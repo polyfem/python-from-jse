@@ -36,7 +36,7 @@ python-from-jse-generate --help
 | --- | --- | --- |
 | Core generator behavior | `test_generator_units.py` | Tree construction, type variants, required fields, list handling, and generated-class behavior. |
 | Generation CLI and paths | `test_generator_runner.py`, `test_regenerate_and_test.py` | Default standalone paths, schema patches, optional config inputs, package import behavior, and the full regeneration workflow. |
-| Generated API surface | `test_generated_api.py`, `test_model_builder.py` | Factory helpers, public API naming, manifests, model-builder relationships, selections, and section assembly. |
+| Generated API surface | `test_generated_api.py`, `test_model_builder.py` | Factory helpers, public API naming, manifests, schema-driven model methods, and regeneration after spec or configuration changes. |
 | Config validators | `test_validators.py`, `test_id_relationship_rules.py` | Validation rules for `api_aliases` and `id_relationships` against generated manifests. |
 | Repo readiness and docs | `test_repo_readiness.py`, `test_generator_examples.py` | CI coverage, packaging metadata, ignored artifacts, README guidance, and generic example boundaries. |
 | Optional full-spec smoke | `test_full_spec_smoke.py` | Smoke coverage against the real PolyFEM full spec when those external files are available. |

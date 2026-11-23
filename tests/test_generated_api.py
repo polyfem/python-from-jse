@@ -2,6 +2,7 @@ import unittest
 
 from tests.generator_test_helpers import (
     FIXTURE_SPEC_DIR,
+    UNIT_RECORD,
     import_generator,
     module_from_generated_api_text,
     module_from_generated_text,
@@ -85,7 +86,7 @@ class GeneratedApiTests(unittest.TestCase):
                 "pointer": "/time/dt",
                 "type": "float",
             },
-        ], spec_dir=FIXTURE_SPEC_DIR)
+        ], spec_dir=FIXTURE_SPEC_DIR, record_helpers=UNIT_RECORD)
         generated_module = module_from_generated_text(generator.generated_class_text(root))
         api_module = module_from_generated_api_text(
             generator.generated_api_text(root),
@@ -137,7 +138,7 @@ class GeneratedApiTests(unittest.TestCase):
             direct.as_dict()["time"],
             api_module.time(tend=0.02, dt=0.01).as_dict(),
         )
-        model = api_module.model(relationships=[])
+        model = api_module.model()
         self.assertIs(model.time(tend=0.02, dt=0.01), model)
         built = model.config(geometry=via_api.geometry, materials=via_api.materials)
         self.assertEqual(direct.as_dict(), built.as_dict())
@@ -146,130 +147,6 @@ class GeneratedApiTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             api_module.time(dt=0.01)
 
-
-    def test_model_geometry_methods_follow_new_spec_types(self):
-        generator = import_generator("json_to_tree_new_geometry")
-        root = generator.build_tree([
-            {"pointer": "/", "type": "object", "required": ["geometry"]},
-            {"pointer": "/geometry", "type": "list"},
-            {
-                "pointer": "/geometry/*", "type": "object", "type_name": "VoxelMesh",
-                "required": ["type", "mesh"], "optional": ["is_obstacle"],
-            },
-            {"pointer": "/geometry/*/type", "type": "string", "options": ["VoxelMesh"]},
-            {"pointer": "/geometry/*/mesh", "type": "string"},
-            {"pointer": "/geometry/*/is_obstacle", "type": "bool"},
-        ])
-        generated = module_from_generated_text(generator.generated_class_text(root))
-        api = module_from_generated_api_text(generator.generated_api_text(root), generated.Root)
-        model = api.model(relationships=[], selection_helper_rules={})
-        model.voxel_mesh(mesh="grid.mesh", is_obstacle=True)
-        self.assertEqual(
-            [api.voxel_mesh(mesh="grid.mesh", is_obstacle=True).as_dict()],
-            model.config().as_dict()["geometry"],
-        )
-
-    def test_generated_api_exposes_model_builder_factory(self):
-        generator = import_generator("json_to_tree_generated_api_model_builder")
-        root = generator.build_tree([
-            {
-                "pointer": "/",
-                "type": "object",
-                "required": ["geometry", "materials"],
-            },
-            {
-                "pointer": "/geometry",
-                "type": "list",
-            },
-            {
-                "pointer": "/geometry/*",
-                "type": "object",
-                "type_name": "Mesh",
-                "required": ["type", "mesh"],
-                "optional": ["volume_selection"],
-            },
-            {
-                "pointer": "/geometry/*/type",
-                "type": "string",
-                "options": ["mesh"],
-            },
-            {
-                "pointer": "/geometry/*/mesh",
-                "type": "string",
-            },
-            {
-                "pointer": "/geometry/*/volume_selection",
-                "type": "int",
-            },
-            {
-                "pointer": "/materials",
-                "type": "list",
-            },
-            {
-                "pointer": "/materials/*",
-                "type": "object",
-                "type_name": "NeoHookean",
-                "required": ["type", "E", "nu"],
-                "optional": ["id"],
-            },
-            {
-                "pointer": "/materials/*/type",
-                "type": "string",
-                "options": ["NeoHookean"],
-            },
-            {
-                "pointer": "/materials/*/E",
-                "type": "float",
-            },
-            {
-                "pointer": "/materials/*/nu",
-                "type": "float",
-            },
-            {
-                "pointer": "/materials/*/id",
-                "type": "int",
-            },
-        ])
-        generated_module = module_from_generated_text(generator.generated_class_text(root))
-        api_module = module_from_generated_api_text(
-            generator.generated_api_text(root),
-            generated_module.Root,
-        )
-
-        relationships = [
-            {
-                "namespace": "volume",
-                "producer": "geometry[*].volume_selection",
-                "consumer": "materials[*].id",
-                "builder_api": "body.material",
-                "status": "required",
-            }
-        ]
-        model = api_module.model(relationships=relationships)
-        body = model.mesh(mesh="beam.msh")
-        body.material(api_module.neo_hookean(E=20.0, nu=0.45))
-
-        explicit_cfg = api_module.config(
-            geometry=model.geometry(),
-            materials=model.materials(),
-        )
-        cfg = api_module.config(model=model)
-
-        self.assertIs(model.__class__, api_module.ModelBuilder)
-        self.assertEqual(explicit_cfg.as_dict(), cfg.as_dict())
-        self.assertEqual(1, cfg.as_dict()["geometry"][0]["volume_selection"])
-        self.assertEqual(1, cfg.as_dict()["materials"][0]["id"])
-        self.assertNotIn("uuid", repr(cfg.as_dict()))
-
-        new_model = api_module.model(relationships=relationships)
-        new_body = api_module.body(model=new_model)
-        mesh_descriptor = api_module.mesh(mesh="beam.msh")
-        new_body.mesh(mesh_descriptor)
-        new_body.material(api_module.neo_hookean(E=20.0, nu=0.45))
-        new_cfg = api_module.config(model=new_model)
-
-        self.assertEqual(cfg.as_dict(), new_cfg.as_dict())
-        self.assertNotIn("volume_selection", mesh_descriptor.as_dict())
 
     def test_generated_api_prefers_short_name_for_shallow_collision(self):
         generator = import_generator("json_to_tree_generated_api_names")
@@ -596,7 +473,7 @@ class GeneratedApiTests(unittest.TestCase):
                 "type": "include",
                 "spec_file": "value-no.json",
             },
-        ], spec_dir=FIXTURE_SPEC_DIR)
+        ], spec_dir=FIXTURE_SPEC_DIR, record_helpers=UNIT_RECORD)
         generated_module = module_from_generated_text(generator.generated_class_text(root))
         api_module = module_from_generated_api_text(
             generator.generated_api_text(root),

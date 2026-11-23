@@ -13,6 +13,15 @@ It reads a JSON schema-like spec and emits:
 This repository contains the generator, generic examples, validators, and tests.
 Keep project-specific schemas and API settings in the project that uses it.
 
+Without project overrides, `model()` exposes setters for the root fields in
+the supplied spec. A project can pass `--overrides` to select its own builder
+base, helpers and exclusions. The optional `--api-aliases` file accepts
+`shortcuts`, `field_alias_suffixes` and `factory_names` alongside its alias list.
+`--relationships` accepts either a list of relationships or an object with
+`relationships` and optional `id_groups`. Generation validates staged outputs
+before replacing the previous files, including removal of obsolete relationship
+metadata.
+
 ## Standalone Usage
 
 Install the generator from this repository:

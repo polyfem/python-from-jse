@@ -22,6 +22,7 @@ from tests.generator_test_helpers import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_CONFIG = PROJECT_ROOT.parent / "generator-config" / "builder.json"
 POLYFEM_ALIASES_PATH = PROJECT_ROOT.parent / "generator-config" / "api_aliases.json"
 POLYFEM_RELATIONSHIPS_PATH = (
     PROJECT_ROOT.parent / "generator-config" / "id_relationships.json"
@@ -29,10 +30,15 @@ POLYFEM_RELATIONSHIPS_PATH = (
 
 
 @unittest.skipUnless(
-    FULL_SPEC_SCHEMA_FILE.exists() and polyfem_linked_specs_available(),
-    "PolyFEM full spec or linked solver specs are not present",
+    FULL_SPEC_SCHEMA_FILE.exists() and PROJECT_CONFIG.exists()
+    and POLYFEM_ALIASES_PATH.exists() and polyfem_linked_specs_available(),
+    "PolyFEM full spec, project config or linked solver specs are not present",
 )
 class FullSpecSmokeTests(unittest.TestCase):
+    def setUp(self):
+        runner = import_runner("full_spec_project_config")
+        self.config = runner.merged_generator_overrides(PROJECT_CONFIG, POLYFEM_ALIASES_PATH)
+
     def test_generated_api_wraps_contact_json_like_shapes_from_full_spec(self):
         generator = import_generator("json_to_tree_generated_api_contact_shapes")
         with open(FULL_SPEC_SCHEMA_FILE, encoding="utf-8") as f:
@@ -40,10 +46,12 @@ class FullSpecSmokeTests(unittest.TestCase):
                 json.load(f),
                 spec_dir=FULL_SPEC_SCHEMA_FILE.parent,
                 include_dirs=POLYFEM_INCLUDE_SPEC_DIRS,
+                excluded_paths=self.config["exclude_paths"],
+                record_helpers=self.config["record_helpers"],
             )
         generated_module = module_from_generated_text(generator.generated_class_text(root))
         api_module = module_from_generated_api_text(
-            generator.generated_api_text(root),
+            generator.generated_api_text(root, self.config),
             generated_module.Root,
         )
 
@@ -113,22 +121,22 @@ class FullSpecSmokeTests(unittest.TestCase):
         self.assertTrue(payload["solver"]["nonlinear"]["Newton"]["force_psd_projection"])
 
     @unittest.skipUnless(
-        POLYFEM_ALIASES_PATH.exists() and POLYFEM_RELATIONSHIPS_PATH.exists(),
-        "PolyFEM generator config is not present",
+        POLYFEM_RELATIONSHIPS_PATH.exists(),
+        "PolyFEM relationships config is not present",
     )
     def test_generated_api_smokes_new_elastic_materials_from_full_spec(self):
         generator = import_generator("json_to_tree_generated_api_elastic_material_smoke")
-        runner = import_runner("generate_with_overrides_elastic_material_smoke")
         with open(FULL_SPEC_SCHEMA_FILE, encoding="utf-8") as f:
             root = generator.build_tree(
                 json.load(f),
                 spec_dir=FULL_SPEC_SCHEMA_FILE.parent,
                 include_dirs=POLYFEM_INCLUDE_SPEC_DIRS,
+                excluded_paths=self.config["exclude_paths"],
+                record_helpers=self.config["record_helpers"],
             )
-        overrides = runner.merged_generator_overrides(api_aliases_path=POLYFEM_ALIASES_PATH)
         generated_module = module_from_generated_text(generator.generated_class_text(root))
         api_module = module_from_generated_api_text(
-            generator.generated_api_text(root, generator_overrides=overrides),
+            generator.generated_api_text(root, generator_overrides=self.config),
             generated_module.Root,
         )
 
@@ -176,9 +184,9 @@ class FullSpecSmokeTests(unittest.TestCase):
             thermo.check_required()
         self.assertEqual("", stdout.getvalue())
 
-        with POLYFEM_RELATIONSHIPS_PATH.open(encoding="utf-8") as f:
-            relationships = json.load(f)
-        model = api_module.model(relationships=relationships)
+        from generator.id_relationships import load_relationship_config, namespace_groups
+        relationships, rules = load_relationship_config(POLYFEM_RELATIONSHIPS_PATH)
+        model = api_module.model(relationships=relationships, namespaces=namespace_groups(relationships, rules))
         body = model.mesh(mesh="box.msh", volume_selection=7)
         body.material(api_module.active_fiber(
             activation=1.0,
@@ -215,10 +223,12 @@ class FullSpecSmokeTests(unittest.TestCase):
                 json.load(f),
                 spec_dir=FULL_SPEC_SCHEMA_FILE.parent,
                 include_dirs=POLYFEM_INCLUDE_SPEC_DIRS,
+                excluded_paths=self.config["exclude_paths"],
+                record_helpers=self.config["record_helpers"],
             )
         generated_module = module_from_generated_text(generator.generated_class_text(root))
         api_module = module_from_generated_api_text(
-            generator.generated_api_text(root),
+            generator.generated_api_text(root, self.config),
             generated_module.Root,
         )
 
@@ -268,10 +278,12 @@ class FullSpecSmokeTests(unittest.TestCase):
                 json.load(f),
                 spec_dir=FULL_SPEC_SCHEMA_FILE.parent,
                 include_dirs=POLYFEM_INCLUDE_SPEC_DIRS,
+                excluded_paths=self.config["exclude_paths"],
+                record_helpers=self.config["record_helpers"],
             )
         generated_module = module_from_generated_text(generator.generated_class_text(root))
         api_module = module_from_generated_api_text(
-            generator.generated_api_text(root),
+            generator.generated_api_text(root, self.config),
             generated_module.Root,
         )
 
@@ -298,10 +310,12 @@ class FullSpecSmokeTests(unittest.TestCase):
                 json.load(f),
                 spec_dir=FULL_SPEC_SCHEMA_FILE.parent,
                 include_dirs=POLYFEM_INCLUDE_SPEC_DIRS,
+                excluded_paths=self.config["exclude_paths"],
+                record_helpers=self.config["record_helpers"],
             )
         generated_module = module_from_generated_text(generator.generated_class_text(root))
         api_module = module_from_generated_api_text(
-            generator.generated_api_text(root),
+            generator.generated_api_text(root, self.config),
             generated_module.Root,
         )
 

@@ -4,8 +4,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from generator.id_relationships import (
+    load_id_relationships,
+    namespace_groups,
+    paired_namespaces as configured_pairs,
+    parse_relationship_config,
     relationships_by_builder_api,
-    validate_id_relationships,
 )
 
 
@@ -112,11 +115,14 @@ def validate_relationships_against_manifests(
     relationships,
     class_tree_manifest,
     generated_api_manifest,
+    *, paired_namespaces=(), namespaces=None, rules=None,
 ):
     issues = []
 
     try:
-        relationships = validate_id_relationships(relationships)
+        relationships, rules = parse_relationship_config(relationships, rules)
+        namespace_groups(relationships, rules)
+        pairs = [*paired_namespaces, *configured_pairs(rules)]
     except ValueError as exc:
         return [f"id_relationships.json structure error: {exc}"]
 
@@ -126,10 +132,15 @@ def validate_relationships_against_manifests(
         issues.append(str(exc))
 
     class_tree = ClassTreeIndex(class_tree_manifest)
-    api_class_paths = _manifest_class_paths(generated_api_manifest)
+    if namespaces is None:
+        namespaces = rules.get("namespaces")
+    # Root is the public config constructor, outside the list of generated factories.
+    api_class_paths = {"Root"} | _manifest_class_paths(generated_api_manifest)
 
     for relationship in relationships:
         builder_api = relationship["builder_api"]
+        if namespaces is not None and relationship["namespace"] not in namespaces:
+            issues.append(f"Unknown namespace for {builder_api}: {relationship['namespace']}")
         for field in ("producer", "consumer"):
             relationship_path = relationship[field]
             match = class_tree.resolve_path(relationship_path)
@@ -147,7 +158,11 @@ def validate_relationships_against_manifests(
                     % (field, builder_api, relationship_path)
                 )
 
-    issues.extend(_check_surface_point_boundary_parity(relationships))
+    for first, second in pairs:
+        left = _relationships_by_suffix(relationships, first)
+        right = _relationships_by_suffix(relationships, second)
+        if left != right:
+            issues.append(f"Relationship methods differ between {first} and {second}: {left} != {right}")
     return issues
 
 
@@ -155,11 +170,13 @@ def check_files(
     relationships_path=DEFAULT_RELATIONSHIPS_PATH,
     class_tree_manifest_path=DEFAULT_CLASS_TREE_MANIFEST_PATH,
     generated_api_manifest_path=DEFAULT_GENERATED_API_MANIFEST_PATH,
+    **rules,
 ):
     return validate_relationships_against_manifests(
         load_json(relationships_path),
         load_json(class_tree_manifest_path),
         load_json(generated_api_manifest_path),
+        **rules,
     )
 
 
@@ -198,7 +215,7 @@ def main(argv=None):
             print(f"- {issue}")
         return 1
 
-    relationship_count = len(load_json(args.relationships))
+    relationship_count = len(load_id_relationships(args.relationships))
     print(
         "OK: %d id relationship(s) match generated manifests."
         % relationship_count
@@ -230,36 +247,11 @@ def _leaf_param_candidates(class_leaf):
     return candidates
 
 
-def _check_surface_point_boundary_parity(relationships):
-    surface = _boundary_relationships_by_api_suffix(relationships, "surface")
-    point = _boundary_relationships_by_api_suffix(relationships, "point")
-    issues = []
-
-    for api_suffix in sorted(set(surface) ^ set(point)):
-        issues.append(
-            "surface/point boundary relationship mismatch for %s: "
-            "surface=%s point=%s"
-            % (api_suffix, surface.get(api_suffix), point.get(api_suffix))
-        )
-
-    for api_suffix in sorted(set(surface).intersection(point)):
-        if surface[api_suffix] != point[api_suffix]:
-            issues.append(
-                "surface/point boundary relationship mismatch for %s: "
-                "surface=%s point=%s"
-                % (api_suffix, surface[api_suffix], point[api_suffix])
-            )
-
-    return issues
-
-
-def _boundary_relationships_by_api_suffix(relationships, namespace):
+def _relationships_by_suffix(relationships, namespace):
     prefix = namespace + "."
     result = {}
     for relationship in relationships:
         if relationship["namespace"] != namespace:
-            continue
-        if not relationship["consumer"].startswith("boundary_conditions."):
             continue
         builder_api = relationship["builder_api"]
         if not builder_api.startswith(prefix):

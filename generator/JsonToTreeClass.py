@@ -1,9 +1,11 @@
+import ast
 import importlib.util
 import json
 import keyword
 from pathlib import Path
 import re
 import textwrap
+import tempfile
 
 
 def _load_local_symbol(module_name, symbol_name):
@@ -51,13 +53,30 @@ PRIMITIVE_TYPE_EXPRESSIONS = {
 INLINE_PRIMITIVE_TYPES = set(PRIMITIVE_TYPE_EXPRESSIONS)
 LIST_ITEM_NAME = "item"
 
-def is_value_with_unit_node(node):
-    return (
-        node.type == "object"
-        and node.type_name in (None, "ValueWithUnit")
-        and set(node._required) == {"value", "unit"}
-        and not node._optional
-    )
+def configure_record_helpers(root, rules):
+    helpers = {}
+    for rule in rules:
+        name = validate_api_function_name(rule["name"])
+        fields = rule["fields"]
+        if not fields or len(fields) != len(set(fields)):
+            raise ValueError(f"Invalid fields for record helper {name}: {fields}")
+        for field in fields:
+            validate_api_function_name(field)
+        pending = [root]
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            pending.extend(node._required.values())
+            pending.extend(node._optional.values())
+            if node.type == "object" and not node._optional and set(node._required) == set(fields):
+                helpers[name] = fields
+                if node.type_name in rule.get("inline_types", []):
+                    node.inline_record = True
+    return helpers
+
 
 def is_inline_polymorphic(node):
     if node.type != "polymorphic" or node.type_name is not None:
@@ -73,7 +92,7 @@ def is_inline_polymorphic(node):
             return False
         if child.type in INLINE_PRIMITIVE_TYPES:
             continue
-        if is_value_with_unit_node(child):
+        if child.inline_record:
             continue
         return False
 
@@ -179,7 +198,7 @@ class ClassGenerator(object):
                 allowed.append(PRIMITIVE_TYPE_EXPRESSIONS[child.type])
             elif child.type == "list":
                 allowed.append("list")
-            elif is_value_with_unit_node(child):
+            elif child.inline_record:
                 schemas.append(self.inline_schema_expr(child))
 
         return allowed, schemas
@@ -281,7 +300,7 @@ class ClassGenerator(object):
             dict_condition = ", ".join(dict_condition)
 
             self._init_input.append(
-                f'value : object = None'
+                'value : object = None'
             )
             self._init_body.append(
                 f'self._value = class_check(value, [{allowed_classes}]) if value is not None else None'
@@ -765,6 +784,8 @@ class {self._class_name}(object):
 class JsonToTreeClass(object):
 
     def __init__(self, name):
+        self.inline_record = False
+        self.record_helpers: dict[str, list[str]] = {}
         self.name = name
         self.default = None
         self.has_default = False
@@ -1067,7 +1088,6 @@ DEFAULT_GENERATED_DIR = PROJECT_ROOT / "generated"
 DEFAULT_OUTPUT_FILE = DEFAULT_GENERATED_DIR / "generated_class.py"
 DEFAULT_API_OUTPUT_FILE = DEFAULT_GENERATED_DIR / "generated_api.py"
 
-SKIP_POINTER_PREFIXES = ("/preset_problem", "/tests")
 
 def pointer_parts(pointer):
     return [] if pointer == "/" else pointer.strip("/").split("/")
@@ -1077,8 +1097,8 @@ def child_pointer(parent_pointer, child_name):
         return f"/{child_name}"
     return f'{parent_pointer.rstrip("/")}/{child_name}'
 
-def should_skip_pointer(pointer):
-    return any(pointer == prefix or pointer.startswith(f"{prefix}/") for prefix in SKIP_POINTER_PREFIXES)
+def should_skip_pointer(pointer, excluded_paths):
+    return any(pointer == prefix or pointer.startswith(f"{prefix}/") for prefix in excluded_paths)
 
 def joined_pointer(base_pointer, pointer):
     if pointer == "/":
@@ -1115,6 +1135,7 @@ def expand_includes(
     entries,
     base_pointer="/",
     include_stack=None,
+    *, excluded_paths=(),
     spec_dir=None,
     include_dirs=None,
 ):
@@ -1123,7 +1144,7 @@ def expand_includes(
 
     for entry in entries:
         pointer = joined_pointer(base_pointer, entry.get("pointer", "/"))
-        if should_skip_pointer(pointer):
+        if should_skip_pointer(pointer, excluded_paths):
             continue
 
         if entry.get("type") == "include":
@@ -1144,6 +1165,7 @@ def expand_includes(
                     included_entries,
                     pointer,
                     include_stack + [spec_file],
+                    excluded_paths=excluded_paths,
                     spec_dir=spec_dir,
                     include_dirs=include_dirs,
                 )
@@ -1156,7 +1178,7 @@ def expand_includes(
 
     return expanded
 
-def filtered_entry(entry):
+def filtered_entry(entry, excluded_paths):
     entry = dict(entry)
     pointer = entry.get("pointer", "/")
 
@@ -1165,7 +1187,7 @@ def filtered_entry(entry):
         if values:
             entry[key] = [
                 value for value in values
-                if not should_skip_pointer(child_pointer(pointer, value))
+                if not should_skip_pointer(child_pointer(pointer, value), excluded_paths)
             ]
 
     return entry
@@ -1234,6 +1256,11 @@ def default_generator_overrides():
         "api_aliases": [],
         "shortcuts": {},
         "groups": {},
+        "record_helpers": [],
+        "exclude_paths": [],
+        "builder": {},
+        "factory_names": {},
+        "field_alias_suffixes": [],
     }
 
 def normalized_generator_overrides(overrides=None):
@@ -1256,7 +1283,20 @@ def load_generator_overrides(overrides_file=None):
         return default_generator_overrides()
 
     with open(overrides_file, encoding="utf-8") as f:
-        return normalized_generator_overrides(json.load(f))
+        overrides = normalized_generator_overrides(json.load(f))
+    builder = overrides["builder"]
+    if "source_root" in builder:
+        module, class_name = builder["base"].rsplit(".", 1)
+        source = Path(overrides_file).parent / builder["source_root"] / Path(*module.split(".")).with_suffix(".py")
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for cls in tree.body:
+            if isinstance(cls, ast.ClassDef) and cls.name == class_name:
+                builder["declared_section_handlers"] = [
+                    method.name for method in cls.body
+                    if isinstance(method, ast.FunctionDef) and method.name.startswith("_section_")
+                ]
+                break
+    return overrides
 
 def patch_field_pointer(target, name):
     target = target or "/"
@@ -1313,13 +1353,25 @@ def validate_api_function_name(name):
     return name
 
 def class_tree_manifest(root):
-    return [
-        {
-            "class_path": api_class_expr(path),
-            "params": api_all_fields(node),
-        }
-        for path, node in collect_class_tree(root)
-    ]
+    manifest = []
+    locations = {}
+    for path, node in collect_class_tree(root):
+        schema_path = ""
+        if len(path) > 1:
+            parent_path, parent_kind = locations[tuple(path[:-1])]
+            if parent_kind == "list":
+                schema_path = parent_path + "[*]"
+            elif parent_kind == "polymorphic":
+                schema_path = parent_path
+            else:
+                schema_path = ".".join(filter(None, (parent_path, node.name)))
+        locations[tuple(path)] = (schema_path, node.type)
+        entry = {"class_path": api_class_expr(path), "params": api_all_fields(node)}
+        if node.type == "object" and node.type_name:
+            entry.update(schema_path=schema_path, variant=py_function_name(node.type_name))
+        manifest.append(entry)
+    return manifest
+
 
 def generated_api_export_plan(class_entries, generator_overrides=None):
     overrides = normalized_generator_overrides(generator_overrides)
@@ -1567,7 +1619,7 @@ def generated_api_class_type_names_text(class_entries):
 
     return "{\n" + "".join(lines) + "}"
 
-def api_shortcut_name_options(path):
+def api_shortcut_name_options(path, rules):
     if path == ["Root"]:
         return []
 
@@ -1575,8 +1627,10 @@ def api_shortcut_name_options(path):
 
     if len(path) >= 4 and current == "item":
         parent = py_function_name(path[-2])
-        if parent.endswith("_boundary"):
-            base = parent[: -len("_boundary")]
+        for suffix in rules.get("list_item_suffixes", []):
+            if not parent.endswith(suffix):
+                continue
+            base = parent.removesuffix(suffix)
             return [
                 base,
                 f"{py_function_name(path[-3])}_{base}",
@@ -1585,8 +1639,10 @@ def api_shortcut_name_options(path):
 
     if len(path) >= 4:
         parent = py_function_name(path[-2])
-        if parent.endswith("_selection"):
-            base = parent[: -len("_selection")]
+        for suffix in rules.get("variant_parent_suffixes", []):
+            if not parent.endswith(suffix):
+                continue
+            base = parent.removesuffix(suffix)
             owner = py_function_name(path[-3])
             return [
                 f"{base}_{current}",
@@ -1594,20 +1650,20 @@ def api_shortcut_name_options(path):
                 "_".join(py_function_name(part) for part in path[1:]),
             ]
 
-    if len(path) == 3 and path[1] == "Output":
+    if len(path) == 3 and path[1] in rules.get("prefix_sections", []):
         return [
-            f"output_{current}",
+            f"{py_function_name(path[1])}_{current}",
             "_".join(py_function_name(part) for part in path[1:]),
         ]
 
     return []
 
-def generated_api_shortcut_factories_text(class_entries, api_names, extra_used=None):
-    used = set(api_names.values()) | set(extra_used or ()) | {"config", "unit"}
+def generated_api_shortcut_factories_text(class_entries, api_names, rules, extra_used=None):
+    used = set(api_names.values()) | set(extra_used or ()) | {"config", "model"}
     lines = []
 
     for path, _node in class_entries:
-        for name in api_shortcut_name_options(path):
+        for name in api_shortcut_name_options(path, rules):
             if name in used:
                 continue
             used.add(name)
@@ -1621,7 +1677,7 @@ def {name}(*args, **kwargs):
 
     return "".join(lines)
 
-def generated_api_field_aliases_text(class_entries):
+def generated_api_field_aliases_text(class_entries, suffixes):
     lines = []
 
     for path, node in class_entries:
@@ -1629,10 +1685,11 @@ def generated_api_field_aliases_text(class_entries):
         aliases = []
         for child in list(node._required.values()) + list(node._optional.values()):
             field_name = py_function_name(child.name)
-            if not field_name.endswith("_boundary"):
+            suffix = next((s for s in suffixes if field_name.endswith(s)), None)
+            if not suffix:
                 continue
 
-            alias = field_name[: -len("_boundary")]
+            alias = field_name.removesuffix(suffix)
             if not alias or alias in field_names:
                 continue
 
@@ -1742,18 +1799,19 @@ def apply_type_name_defaults(node, visited=None):
     for child in list(node._required.values()) + list(node._optional.values()):
         apply_type_name_defaults(child, visited)
 
-def build_tree(schema_entries, spec_dir=None, include_dirs=None):
+def build_tree(schema_entries, spec_dir=None, include_dirs=None, *, excluded_paths=(), record_helpers=()):
     root = JsonToTreeClass("root")
     schema = expand_includes(
         schema_entries,
+        excluded_paths=excluded_paths,
         spec_dir=spec_dir,
         include_dirs=include_dirs,
     )
 
     schema = [
-        filtered_entry(entry)
+        filtered_entry(entry, excluded_paths)
         for entry in schema
-        if not should_skip_pointer(entry.get("pointer", "/"))
+        if not should_skip_pointer(entry.get("pointer", "/"), excluded_paths)
     ]
 
     def ensure_pointer(root_node, pointer):
@@ -1946,6 +2004,7 @@ def build_tree(schema_entries, spec_dir=None, include_dirs=None):
 
     prune_variant_fields(root)
     apply_type_name_defaults(root)
+    root.record_helpers = configure_record_helpers(root, record_helpers)
     return root
 
 def generated_class_text(root):
@@ -2050,7 +2109,7 @@ def enum_check(value, enum):
     except (ValueError, TypeError):
         allowed = [e.value for e in enum]
         raise ValueError(
-            f"Invalid value for time_steps: {value!r}. "
+            f"Invalid enum value: {value!r}. "
             f"Allowed values are: {allowed}"
         ) from None
 
@@ -2058,8 +2117,8 @@ def range_check(value, min, max):
     if (value >= min if min is not None else True) and (value <= max if max is not None else True):
         return value
     else:
-        min_text = f" {min} â‰¤" if min is not None else ""
-        max_text = f" â‰¤ {max}" if max is not None else ""
+        min_text = f" {min} Ã¢â€°Â¤" if min is not None else ""
+        max_text = f" Ã¢â€°Â¤ {max}" if max is not None else ""
 
         raise TypeError(f"Value {value} is out of range. Expected{min_text} value{max_text}.")
 
@@ -2072,12 +2131,91 @@ def type_check(variable, tp):
 """
     return prelude + generated_class
 
+def generated_builder_class(builder, sections, class_for_section, class_paths, export_plan):
+    # Every root field is available on the builder, including primitive fields.
+    builder_methods = []
+    section_methods = builder.get("section_methods", {})
+    missing = section_methods.keys() - sections.keys()
+    if missing:
+        raise ValueError(f"Configured builder sections missing from spec: {sorted(missing)}")
+    for section in sections:
+        name = py_function_name(section)
+        handler = section_methods.get(section, "_section_" + name)
+        if section in section_methods or handler in builder.get("declared_section_handlers", ()):
+            if not handler.isidentifier() or keyword.iskeyword(handler):
+                raise ValueError(f"Invalid section handler: {handler!r}")
+            builder_methods.append(f"    {name} = _BaseModelBuilder.{handler}\n")
+            continue
+        cls = class_for_section.get(section)
+        if cls:
+            signature = "*args, **kwargs"
+            value = f"_construct({cls}, *args, **kwargs)"
+        else:
+            signature, value = "value", "value"
+        builder_methods.append(f"""
+    if hasattr(_BaseModelBuilder, {"_section_" + name!r}):
+        {name} = _BaseModelBuilder._section_{name}
+    elif not hasattr(_BaseModelBuilder, {name!r}):
+        def {name}(self, {signature}):
+            return self._set_config_section({section!r}, {value})
+""")
+    item_methods = builder.get("item_methods", {})
+    for parent, handler in item_methods.items():
+        if parent not in class_paths:
+            raise ValueError(f"Unknown builder item container: {parent}")
+        if not handler.isidentifier() or keyword.iskeyword(handler):
+            raise ValueError(f"Invalid builder method: {handler!r}")
+    handlers = {
+        path: "_item_" + py_function_name(section)
+        for section, path in class_for_section.items()
+        if builder.get("base") and sections[section].type in ("list", "polymorphic")
+    }
+    handlers.update(item_methods)
+    for parent, handler in handlers.items():
+        methods = []
+        for entry in export_plan:
+            owner = entry["class_path"].rsplit(".", 1)[0]
+            if entry["exported"] and owner == parent:
+                name = entry["api_custom_name"] or entry["api_generated_name"]
+                methods.append(f"        {name} = _bind_item_factory(_BaseModelBuilder.{handler}, {handler!r}, {name!r})\n")
+        if methods:
+            builder_methods.append(f"\n    if hasattr(_BaseModelBuilder, {handler!r}):\n" + "".join(methods))
+    return "class ModelBuilder(_BaseModelBuilder):\n    pass\n" + "".join(builder_methods)
+
+
+def generated_builder_base(builder):
+    base = builder.get("base")
+    if base:
+        module, symbol = base.rsplit(".", 1)
+        for part in [*module.split("."), symbol]:
+            if not part.isidentifier() or keyword.iskeyword(part):
+                raise ValueError(f"Invalid builder import: {base!r}")
+        return f"from {module} import {symbol} as _BaseModelBuilder"
+    return """class _BaseModelBuilder:
+    def __init__(self, api_module):
+        self._api = api_module
+        self._config_sections = {}
+
+    def _set_config_section(self, name, value):
+        self._config_sections[name] = value
+        return self
+
+    def config(self, **kwargs):
+        duplicates = self._config_sections.keys() & kwargs.keys()
+        if duplicates:
+            raise TypeError(f"Configuration already set on model: {sorted(duplicates)}")
+        return self._api.config(**self._config_sections, **kwargs)
+"""
+
+
 def generated_api_text(root, generator_overrides=None):
     class_entries = collect_class_tree(root)
     api_names = generated_api_name_map(class_entries)
     export_plan = generated_api_export_plan(class_entries, generator_overrides)
     factory_lines = []
 
+    overrides = normalized_generator_overrides(generator_overrides)
+    builder = overrides["builder"]
     class_paths = {
         api_class_expr(path): path
         for path, _node in class_entries
@@ -2096,43 +2234,50 @@ def {api_name}(*args, **kwargs):
 """
         )
 
-    builder_methods = []
-    for path, node in class_entries:
-        if len(path) != 2:
-            continue
-        name = py_function_name(node.name)
-        builder_methods.append(f"""
-    if not hasattr(_BaseModelBuilder, {name!r}):
-        def {name}(self, **kwargs):
-            return self._set_config_section({node.name!r}, _construct({api_class_expr(path)}, **kwargs))
-""")
-    for entry in export_plan:
-        if not entry["exported"]:
-            continue
-        path = class_paths[entry["class_path"]]
-        if len(path) == 3 and path[1] == "Geometry":
-            name = entry["api_custom_name"] or entry["api_generated_name"]
-            builder_methods.append(f"""
-    def {name}(self, **kwargs):
-        return self._geometry_item({name!r}, **kwargs)
-""")
-    builder_class = "class ModelBuilder(_BaseModelBuilder):\n    pass\n" + "".join(builder_methods)
+    sections = {**root._required, **root._optional}
+    section_classes = {node.name: api_class_expr(path) for path, node in class_entries if len(path) == 2}
+    builder_class = generated_builder_class(builder, sections, section_classes, class_paths, export_plan)
+    base_source = generated_builder_base(builder)
+    helpers = []
+    for name in builder.get("helpers", []):
+        validate_api_function_name(name)
+        helpers.append(f"def {name}(*, model, **kwargs):\n    return model.{name}(**kwargs)\n")
+    for name, fields in root.record_helpers.items():
+        values = ", ".join(f"{field!r}: {field}" for field in fields)
+        helpers.append(f"def {name}({', '.join(fields)}):\n    return {{{values}}}\n")
+    builder_helpers = "\n".join(helpers)
+    shortcuts = {
+        section: {f"{section}_{field}": field for field in fields} if isinstance(fields, list) else fields
+        for section, fields in overrides["shortcuts"].items()
+    }
+    wrapper_names = {}
+    for section, mapping in shortcuts.items():
+        if section not in sections:
+            raise ValueError(f"Unknown shortcut section: {section}")
+        node = sections[section]
+        allowed = set(api_all_fields(node))
+        if node.type == "polymorphic":
+            for child in (*node._required.values(), *node._optional.values()):
+                allowed.update(api_all_fields(child))
+        for alias, target in mapping.items():
+            if target not in allowed:
+                raise ValueError(f"Unknown shortcut field: {alias} -> {section}.{target}")
+        wrapper_names[section] = section_classes[section].split(".")[-1]
 
     field_wrappers_text = generated_api_field_wrapper_text(class_entries)
-    field_aliases_text = generated_api_field_aliases_text(class_entries)
+    field_aliases_text = generated_api_field_aliases_text(class_entries, overrides["field_alias_suffixes"])
     list_direct_primitive_types_text = generated_api_list_direct_primitive_types_text(class_entries)
     list_variants_text = generated_api_list_variants_text(class_entries)
     polymorphic_variants_text = generated_api_polymorphic_variants_text(class_entries)
     class_type_names_text = generated_api_class_type_names_text(class_entries)
     factories = "".join(factory_lines)
+    reserved = set(root.record_helpers) | set(builder.get("helpers", []))
+    reserved.update(entry["api_custom_name"] for entry in export_plan if entry["api_custom_name"])
     shortcut_factories = generated_api_shortcut_factories_text(
         class_entries,
         api_names,
-        extra_used=[
-            entry["api_custom_name"]
-            for entry in export_plan
-            if entry["api_custom_name"]
-        ],
+        overrides["factory_names"],
+        extra_used=reserved,
     )
     return f'''"""User-friendly factories for the generated Root class.
 
@@ -2143,9 +2288,8 @@ in generated_class.py.
 
 import builtins
 from typing import Any
-import importlib.util
+import typing as _typing
 import sys
-from pathlib import Path
 
 try:
     from .generated_class import Root
@@ -2153,68 +2297,25 @@ except ImportError:
     from generated_class import Root
 
 
-_MISSING_MODULE = object()
+{base_source}
+
+_Builder = _typing.TypeVar("_Builder")
+_Result = _typing.TypeVar("_Result")
+_Params = _typing.ParamSpec("_Params")
 
 
-def _load_module_from_path(module_name, module_path):
-    previous_module = sys.modules.get(module_name, _MISSING_MODULE)
-    spec = importlib.util.spec_from_file_location(module_name, module_path)
-    if spec is None or spec.loader is None:
-        raise ImportError("Could not load %s from %s" % (module_name, module_path))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        _restore_module(module_name, previous_module)
-        raise
-    return module
+def _bind_item_factory(
+    handler: _typing.Callable[_typing.Concatenate[_Builder, str, _Params], _Result],
+    handler_name: str, name: str,
+) -> _typing.Callable[_typing.Concatenate[_Builder, _Params], _Result]:
+    """Bind the factory name while preserving the project's overloads."""
+    def factory(self: _Builder, /, *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        if args:
+            raise TypeError(f"{{name}} accepts keyword arguments only")
+        return getattr(self, handler_name)(name, **kwargs)
+    factory.__name__ = name
+    return factory
 
-
-def _restore_module(module_name, previous_module):
-    if previous_module is _MISSING_MODULE:
-        sys.modules.pop(module_name, None)
-    else:
-        sys.modules[module_name] = previous_module
-
-
-def _load_model_builder():
-    source_file = Path(__file__).resolve()
-    for parent in source_file.parents:
-        for generator_dir in (
-            parent / "generator",
-            parent / "python-from-jse" / "generator",
-        ):
-            model_builder_path = generator_dir / "model_builder.py"
-            if not model_builder_path.exists():
-                continue
-
-            previous_modules = {{
-                name: sys.modules.get(name, _MISSING_MODULE)
-                for name in ("id_relationships", "selection_refs")
-            }}
-            try:
-                for dependency_name in ("id_relationships", "selection_refs"):
-                    dependency_path = generator_dir / (dependency_name + ".py")
-                    if dependency_path.exists():
-                        _load_module_from_path(dependency_name, dependency_path)
-                module = _load_module_from_path(
-                    "_generated_api_model_builder",
-                    model_builder_path,
-                )
-            finally:
-                for name, previous_module in previous_modules.items():
-                    _restore_module(name, previous_module)
-
-            return module.ModelBuilder
-
-    raise ModuleNotFoundError(
-        "Could not find python-from-jse/generator/model_builder.py "
-        "from generated API file %s" % source_file
-    )
-
-
-_BaseModelBuilder = _load_model_builder()
 
 {builder_class}
 
@@ -2338,24 +2439,8 @@ def _select_variant(data, variants):
     raise TypeError(f"Could not choose a generated variant for keys {{sorted(keys)!r}}")
 
 
-def unit(value, unit):
-    return {{"value": value, "unit": unit}}
-
-
-_CONFIG_SECTION_SHORTCUTS = {{
-    "time": {{
-        "time_tend": "tend",
-        "time_dt": "dt",
-    }},
-    "contact": {{
-        "contact_enabled": "enabled",
-        "contact_dhat": "dhat",
-    }},
-}}
-_CONFIG_SECTION_WRAPPER_NAMES = {{
-    "time": "Time",
-    "contact": "Contact",
-}}
+_CONFIG_SECTION_SHORTCUTS = {shortcuts!r}
+_CONFIG_SECTION_WRAPPER_NAMES = {wrapper_names!r}
 
 
 def _config_section_wrapper(section):
@@ -2397,7 +2482,7 @@ def _expand_config_shortcuts(kwargs):
 
 def config(**kwargs) -> Any:
     values = dict(kwargs)
-    if "model" in values:
+    if {"model" not in sections!r} and "model" in values:
         model_builder = values.pop("model")
         builder_config = getattr(model_builder, "config", None)
         if not callable(builder_config):
@@ -2413,15 +2498,30 @@ def model(**kwargs):
     return ModelBuilder(api_module, **kwargs)
 
 
-def body(*, model, **kwargs) -> Any:
-    builder_body = getattr(model, "body", None)
-    if not callable(builder_body):
-        raise TypeError("body(model=...) requires a model builder with body()")
-    return builder_body(**kwargs)
+{builder_helpers}
 {factories}
 {shortcut_factories}'''
 
 def generate(
+    schema_file=DEFAULT_SCHEMA_FILE,
+    output_file=DEFAULT_OUTPUT_FILE,
+    api_output_file=DEFAULT_API_OUTPUT_FILE,
+    generator_overrides_file=None,
+    manifest_dir=None,
+    generator_overrides=None,
+    include_spec_dirs=None,
+):
+    destination = Path(manifest_dir) if manifest_dir else Path(api_output_file).parent
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        source = generate_into(schema_file, stage / "class.py", stage / "api.py",
+                               generator_overrides_file, stage, generator_overrides, include_spec_dirs)
+        publish = _load_local_symbol("publication", "publish")
+        publish(stage, output_file, api_output_file, destination)
+    return source
+
+
+def generate_into(
     schema_file=DEFAULT_SCHEMA_FILE,
     output_file=DEFAULT_OUTPUT_FILE,
     api_output_file=DEFAULT_API_OUTPUT_FILE,
@@ -2445,6 +2545,8 @@ def generate(
         schema_entries,
         spec_dir=Path(schema_file).parent,
         include_dirs=include_spec_dirs,
+        excluded_paths=generator_overrides["exclude_paths"],
+        record_helpers=generator_overrides["record_helpers"],
     )
     generated_class = generated_class_text(root)
     generated_api = generated_api_text(root, generator_overrides)
@@ -2476,8 +2578,6 @@ def generate(
         json.dump(generated_api_manifest(root, generator_overrides), f, indent=2)
         f.write("\n")
 
-    print(f"Generated {output_file}")
-    print(f"Generated {api_output_file}")
     return generated_class
 
 

@@ -23,18 +23,13 @@ def import_id_relationships(module_name="id_relationships_for_test"):
 
 
 class IdRelationshipRulesTests(unittest.TestCase):
-    def test_default_relationships_file_uses_generic_example_config(self):
-        relationships_module = import_id_relationships()
-
-        self.assertEqual(
-            EXAMPLE_RELATIONSHIPS,
-            relationships_module.DEFAULT_RELATIONSHIPS_FILE,
-        )
+    def test_no_implicit_relationships(self):
+        self.assertEqual([], import_id_relationships().load_id_relationships())
 
     def test_default_relationships_include_generic_item_output_binding(self):
         relationships_module = import_id_relationships()
 
-        relationships = relationships_module.load_id_relationships()
+        relationships = relationships_module.load_id_relationships(EXAMPLE_RELATIONSHIPS)
 
         self.assertEqual(
             [
@@ -52,7 +47,7 @@ class IdRelationshipRulesTests(unittest.TestCase):
     def test_relationships_by_builder_api_finds_generic_consumer(self):
         relationships_module = import_id_relationships()
 
-        relationships = relationships_module.load_id_relationships()
+        relationships = relationships_module.load_id_relationships(EXAMPLE_RELATIONSHIPS)
         by_api = relationships_module.relationships_by_builder_api(relationships)
 
         self.assertEqual("output.selected_item_id", by_api["entity.output"]["consumer"])
@@ -61,7 +56,7 @@ class IdRelationshipRulesTests(unittest.TestCase):
     def test_consumer_root_sections_are_derived_from_relationship_map(self):
         relationships_module = import_id_relationships()
 
-        relationships = relationships_module.load_id_relationships(statuses={"required"})
+        relationships = relationships_module.load_id_relationships(EXAMPLE_RELATIONSHIPS, statuses={"required"})
 
         self.assertEqual(["output"], relationships_module.consumer_root_sections(relationships))
 

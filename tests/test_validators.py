@@ -187,16 +187,19 @@ class IdRelationshipsValidatorTests(unittest.TestCase):
         )
 
     def test_main_reports_success(self):
-        with (
-            mock.patch.object(id_relationships, "check_files", return_value=[]),
-            mock.patch.object(id_relationships, "load_json", return_value=[1, 2, 3]),
-        ):
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                result = id_relationships.main([])
+        directory = Path(self.tmpdir.name)
+        path = directory / "relationships.json"
+        path.write_text(json.dumps({"relationships": self.relationships, "id_groups": {}}))
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = id_relationships.main([
+                "--relationships", str(path),
+                "--class-tree-manifest", str(directory / "class_tree_manifest.json"),
+                "--generated-api-manifest", str(directory / "generated_api_manifest.json"),
+            ])
 
         self.assertEqual(0, result)
-        self.assertIn("OK: 3 id relationship(s)", stdout.getvalue())
+        self.assertIn(f"OK: {len(self.relationships)} id relationship(s)", stdout.getvalue())
 
     def test_main_reports_validation_failure(self):
         with mock.patch.object(id_relationships, "check_files", return_value=["bad relationship"]):

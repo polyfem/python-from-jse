@@ -51,19 +51,11 @@ class GeneratorRunnerTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            package_root = tmp_path / "polyfempy"
+            package_root = tmp_path / "sample_package"
             generated_dir = package_root / "generated_api"
-            generator_dir = tmp_path / "python-from-jse" / "generator"
             generated_dir.mkdir(parents=True)
-            generator_dir.mkdir(parents=True)
             (package_root / "__init__.py").write_text("", encoding="utf-8")
             (generated_dir / "__init__.py").write_text("", encoding="utf-8")
-            (generator_dir / "model_builder.py").write_text(
-                "class ModelBuilder:\n"
-                "    def __init__(self, api_module):\n"
-                "        self.api_module = api_module\n",
-                encoding="utf-8",
-            )
             (generated_dir / "generated_class.py").write_text(
                 generator.generated_class_text(root),
                 encoding="utf-8",
@@ -75,11 +67,11 @@ class GeneratorRunnerTests(unittest.TestCase):
 
             sys.path.insert(0, str(tmp_path))
             try:
-                module = importlib.import_module("polyfempy.generated_api.generated_api")
+                module = importlib.import_module("sample_package.generated_api.generated_api")
             finally:
                 sys.path.remove(str(tmp_path))
                 for name in list(sys.modules):
-                    if name.startswith("polyfempy"):
+                    if name.startswith("sample_package"):
                         sys.modules.pop(name, None)
 
         self.assertEqual({"contact": {"enabled": True}}, module.config(contact={"enabled": True}).as_dict())
@@ -93,9 +85,8 @@ class GeneratorRunnerTests(unittest.TestCase):
 
         text = generator.generated_api_text(root)
 
-        self.assertIn("import importlib.util", text)
-        self.assertIn("spec_from_file_location", text)
-        self.assertIn("model_builder.py", text)
+        self.assertNotIn("spec_from_file_location", text)
+        self.assertNotIn("model_builder.py", text)
         self.assertNotIn("from model_builder import", text)
         self.assertNotIn("sys.path.insert", text)
 
@@ -274,7 +265,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                     with mock.patch.object(runner, "check_id_relationship_files", return_value=[]) as check_mock:
                         with mock.patch.object(runner, "check_api_aliases_files", return_value=[]) as alias_check_mock:
                             with contextlib.redirect_stdout(io.StringIO()):
-                                result = runner.main([
+                                result = runner.generate_checked(runner.parse_args([
                                     "--schema-file",
                                     str(tmp_path / "input.json"),
                                     "--output-file",
@@ -283,7 +274,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                                     str(api_output_file),
                                     "--manifest-dir",
                                     str(manifest_dir),
-                                ])
+                                ]))
 
         self.assertEqual(0, result)
         generate_mock.assert_called_once()
@@ -323,7 +314,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                     with mock.patch.object(runner, "check_id_relationship_files", return_value=[]) as check_mock:
                         with mock.patch.object(runner, "check_api_aliases_files", return_value=[]) as alias_check_mock:
                             with contextlib.redirect_stdout(io.StringIO()):
-                                result = runner.main([
+                                result = runner.generate_checked(runner.parse_args([
                                     "--schema-file",
                                     str(tmp_path / "input.json"),
                                     "--output-file",
@@ -336,7 +327,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                                     str(relationships_path),
                                     "--api-aliases",
                                     str(aliases_path),
-                                ])
+                                ]))
 
         self.assertEqual(0, result)
         generate_mock.assert_called_once()
@@ -345,11 +336,13 @@ class GeneratorRunnerTests(unittest.TestCase):
             manifest_dir / "class_tree_manifest.json",
             manifest_dir / "builder_api_manifest.json",
             model_entry=runner.DEFAULT_MODEL_ENTRY,
+            rules={},
         )
         check_mock.assert_called_once_with(
             relationships_path,
             manifest_dir / "class_tree_manifest.json",
             manifest_dir / "generated_api_manifest.json",
+            rules={},
         )
         alias_check_mock.assert_called_once_with(
             aliases_path,
@@ -368,7 +361,7 @@ class GeneratorRunnerTests(unittest.TestCase):
             manifest_dir = tmp_path / "manifests"
             with mock.patch.object(runner, "generate") as generate_mock:
                 with contextlib.redirect_stdout(io.StringIO()):
-                    result = runner.main([
+                    result = runner.generate_checked(runner.parse_args([
                         "--schema-file",
                         str(tmp_path / "input.json"),
                         "--include-spec-dir",
@@ -379,7 +372,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                         str(api_output_file),
                         "--manifest-dir",
                         str(manifest_dir),
-                    ])
+                    ]))
 
         self.assertEqual(0, result)
         self.assertEqual([include_dir], generate_mock.call_args.kwargs["include_spec_dirs"])
@@ -402,7 +395,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                     ):
                         stdout = io.StringIO()
                         with contextlib.redirect_stdout(stdout):
-                            result = runner.main([
+                            result = runner.generate_checked(runner.parse_args([
                                 "--schema-file",
                                 str(tmp_path / "input.json"),
                                 "--output-file",
@@ -413,7 +406,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                                 str(tmp_path / "manifests"),
                                 "--relationships",
                                 str(tmp_path / "relationships.json"),
-                            ])
+                            ]))
 
         self.assertEqual(1, result)
         self.assertIn("FAILED: id relationship validation found issues", stdout.getvalue())
@@ -438,7 +431,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                         ):
                             stdout = io.StringIO()
                             with contextlib.redirect_stdout(stdout):
-                                result = runner.main([
+                                result = runner.generate_checked(runner.parse_args([
                                     "--schema-file",
                                     str(tmp_path / "input.json"),
                                     "--output-file",
@@ -449,7 +442,7 @@ class GeneratorRunnerTests(unittest.TestCase):
                                     str(tmp_path / "manifests"),
                                     "--api-aliases",
                                     str(tmp_path / "api_aliases.json"),
-                                ])
+                                ]))
 
         self.assertEqual(1, result)
         self.assertIn("FAILED: api aliases validation found issues", stdout.getvalue())

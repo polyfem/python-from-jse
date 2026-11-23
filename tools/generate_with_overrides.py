@@ -1,6 +1,7 @@
 """Run the generated class/API generator with optional maintainer overrides."""
 
 import argparse
+import tempfile
 import json
 from pathlib import Path
 import sys
@@ -17,7 +18,7 @@ from generator.JsonToTreeClass import (  # noqa: E402
     DEFAULT_API_OUTPUT_FILE,
     DEFAULT_OUTPUT_FILE,
     DEFAULT_SCHEMA_FILE,
-    generate,
+    generate_into as generate,
     load_generator_overrides,
 )
 from validators.id_relationships import (  # noqa: E402
@@ -28,7 +29,8 @@ from validators.api_aliases import (  # noqa: E402
     DEFAULT_ALIASES_PATH,
     check_files as check_api_aliases_files,
 )
-from model_builder import DEFAULT_MODEL_ENTRY, write_builder_api_manifest  # noqa: E402
+from generator.publication import publish  # noqa: E402
+from generator.model_builder import DEFAULT_MODEL_ENTRY, write_builder_api_manifest  # noqa: E402
 
 
 def parse_args(argv=None):
@@ -124,6 +126,23 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    manifest_dir = _manifest_dir(args)
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        staged = argparse.Namespace(**vars(args))
+        staged.output_file = stage / "class.py"
+        staged.api_output_file = stage / "api.py"
+        staged.manifest_dir = stage
+        staged.builder_api_manifest = stage / "builder_api_manifest.json"
+        result = generate_checked(staged)
+        if result:
+            return result
+        publish(stage, args.output_file, args.api_output_file, manifest_dir, args.builder_api_manifest)
+    print(f"Generated {args.output_file} and {args.api_output_file}")
+    return 0
+
+
+def generate_checked(args):
     generator_overrides = merged_generator_overrides(
         args.overrides,
         None if args.skip_api_aliases else args.api_aliases,
@@ -137,7 +156,8 @@ def main(argv=None):
         include_spec_dirs=args.include_spec_dir,
     )
     manifest_dir = _manifest_dir(args)
-    if args.relationships is not None:
+    builder = generator_overrides.get("builder", {})
+    if args.relationships is not None or builder:
         builder_api_manifest_path = (
             args.builder_api_manifest
             if args.builder_api_manifest is not None
@@ -148,14 +168,16 @@ def main(argv=None):
             manifest_dir / "class_tree_manifest.json",
             builder_api_manifest_path,
             model_entry=args.model_entry,
+            rules=builder,
         )
-        print(f"Generated {builder_api_manifest_path}")
+
 
     if args.relationships is not None and not args.skip_id_relationship_check:
         issues = check_id_relationship_files(
             args.relationships,
             manifest_dir / "class_tree_manifest.json",
             manifest_dir / "generated_api_manifest.json",
+            rules=builder,
         )
         if issues:
             print("FAILED: id relationship validation found issues:")
@@ -196,27 +218,19 @@ def merged_generator_overrides(overrides_file=None, api_aliases_path=None):
     if api_aliases_path is None:
         return overrides
 
-    aliases = load_api_aliases(api_aliases_path)
-    if not aliases:
-        return overrides
-
-    merged = dict(overrides)
-    merged["api_aliases"] = [
-        *merged.get("api_aliases", []),
-        *aliases,
-    ]
-    return merged
-
-
-def load_api_aliases(path):
-    path = Path(path)
-    with path.open(encoding="utf-8") as f:
+    with Path(api_aliases_path).open(encoding="utf-8") as f:
         data = json.load(f)
 
     aliases = data.get("api_aliases")
     if not isinstance(aliases, list):
-        raise ValueError(f"api aliases file must contain an api_aliases list: {path}")
-    return aliases
+        raise ValueError(f"api aliases file must contain an api_aliases list: {api_aliases_path}")
+    overrides["api_aliases"] = [*overrides["api_aliases"], *aliases]
+    for key in ("shortcuts", "field_alias_suffixes", "factory_names"):
+        if key in data:
+            if overrides[key] and overrides[key] != data[key]:
+                raise ValueError(f"Conflicting {key} in --overrides and --api-aliases")
+            overrides[key] = data[key]
+    return overrides
 
 
 if __name__ == "__main__":

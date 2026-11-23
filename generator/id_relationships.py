@@ -2,12 +2,6 @@ import json
 from pathlib import Path
 
 
-DEFAULT_RELATIONSHIPS_FILE = (
-    Path(__file__).resolve().parents[1]
-    / "examples"
-    / "config_capabilities"
-    / "id_relationships.example.json"
-)
 REQUIRED_RELATIONSHIP_FIELDS = (
     "namespace",
     "producer",
@@ -15,7 +9,6 @@ REQUIRED_RELATIONSHIP_FIELDS = (
     "builder_api",
     "status",
 )
-ALLOWED_NAMESPACES = {"volume", "surface", "point", "curve"}
 ALLOWED_STATUSES = {"required", "supported_later"}
 
 
@@ -49,11 +42,6 @@ def validate_id_relationships(relationships):
                 )
             item[field] = value.strip()
 
-        if item["namespace"] not in ALLOWED_NAMESPACES:
-            raise ValueError(
-                "id relationship %d has unsupported namespace: %r"
-                % (index, item["namespace"])
-            )
         if item["status"] not in ALLOWED_STATUSES:
             raise ValueError(
                 "id relationship %d has unsupported status: %r"
@@ -65,20 +53,33 @@ def validate_id_relationships(relationships):
     return validated
 
 
+def parse_relationship_config(config, rules=None):
+    """Accept the original list or a file that also declares ID groups."""
+    rules = dict(rules or {})
+    if isinstance(config, dict):
+        if "id_groups" in config:
+            groups = config["id_groups"]
+            if not isinstance(groups, dict):
+                raise ValueError("id_groups must be an object")
+            if rules.get("id_groups") and rules["id_groups"] != groups:
+                raise ValueError("Conflicting id_groups in --overrides and --relationships")
+            rules["id_groups"] = groups
+        config = config.get("relationships")
+    return validate_id_relationships(config), rules
+
+
+def load_relationship_config(path=None, *, statuses=None, rules=None):
+    config = [] if path is None else json.loads(Path(path).read_text(encoding="utf-8"))
+    relationships, rules = parse_relationship_config(config, rules)
+    if statuses is not None:
+        allowed = set(statuses)
+        relationships = [item for item in relationships if item["status"] in allowed]
+    return relationships, rules
+
+
 def load_id_relationships(path=None, *, statuses=None):
-    relationships_path = Path(path) if path is not None else DEFAULT_RELATIONSHIPS_FILE
-    with relationships_path.open(encoding="utf-8") as f:
-        relationships = validate_id_relationships(json.load(f))
-
-    if statuses is None:
-        return relationships
-
-    allowed = set(statuses)
-    return [
-        relationship
-        for relationship in relationships
-        if relationship["status"] in allowed
-    ]
+    relationships, _ = load_relationship_config(path, statuses=statuses)
+    return relationships
 
 
 def relationships_by_builder_api(relationships):
@@ -112,20 +113,24 @@ def _path_root(path):
         raise ValueError("unsupported empty relationship path root: %r" % path)
     return root
 
+def namespace_groups(relationships, rules):
+    """Each relationship namespace owns its IDs unless the project shares a group."""
+    result = {item["namespace"]: item["namespace"] for item in relationships}
+    result.update(rules.get("namespaces", {}))
+    declared = set()
+    for group, options in rules.get("id_groups", {}).items():
+        members = options.get("members", [group])
+        if not members or declared.intersection(members) or len(members) != len(set(members)):
+            raise ValueError(f"Empty or repeated namespace in ID group {group!r}: {members!r}")
+        declared.update(members)
+        result.update(dict.fromkeys(members, group))
+    return result
 
 
-
-
-
-# {
-#     "body.material": {
-#         "namespace": "volume",
-#         "consumer": "materials[*].id",
-#         ...
-#     },
-#     "body.velocity": {
-#         "namespace": "volume",
-#         "consumer": "initial_conditions.velocity[*].id",
-#         ...
-#     }
-# }
+def paired_namespaces(rules):
+    pairs = list(rules.get("paired_namespaces", []))
+    for group, options in rules.get("id_groups", {}).items():
+        if options.get("same_methods"):
+            first, *others = options.get("members", [group])
+            pairs.extend((first, other) for other in others)
+    return pairs

@@ -1,9 +1,8 @@
-import contextlib
+import sys
 import importlib.util
 import os
 import types
 from pathlib import Path
-from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -11,6 +10,7 @@ GENERATOR_PATH = PROJECT_ROOT / "generator" / "JsonToTreeClass.py"
 GENERATED_PATH = PROJECT_ROOT / "generated" / "generated_class.py"
 RUNNER_PATH = PROJECT_ROOT / "tools" / "generate_with_overrides.py"
 FIXTURE_SPEC_DIR = PROJECT_ROOT / "tests" / "fixtures" / "specs"
+UNIT_RECORD = [{"name": "unit", "fields": ["value", "unit"], "inline_types": [None, "ValueWithUnit"]}]
 DEFAULT_POLYFEM_SPEC_DIR = PROJECT_ROOT.parent / "external" / "polyfem" / "json-specs"
 POLYFEM_SPEC_DIR = Path(os.environ.get("POLYFEM_SPEC_DIR", DEFAULT_POLYFEM_SPEC_DIR))
 FULL_SPEC_SCHEMA_FILE = POLYFEM_SPEC_DIR / "input-spec.json"
@@ -67,10 +67,15 @@ def module_from_generated_api_text(text, root_class):
     generated_class = types.ModuleType("generated_class")
     generated_class.__dict__["Root"] = root_class
     module.__dict__["Root"] = root_class
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(mock.patch.dict(
-            "sys.modules",
-            {"generated_class": generated_class, module.__name__: module},
-        ))
+    modules = {"generated_class": generated_class, module.__name__: module}
+    previous = {name: sys.modules.get(name) for name in modules}
+    sys.modules.update(modules)
+    try:
         exec(compile(text, "generated_api_for_test.py", "exec"), module.__dict__)
+    finally:
+        for name, original in previous.items():
+            if original is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
     return module
