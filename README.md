@@ -22,6 +22,12 @@ base, helpers and exclusions. The optional `--api-aliases` file accepts
 before replacing the previous files, including removal of obsolete relationship
 metadata.
 
+A relationship used by several namespaces can list their source paths under
+`producers` and each method's target path under `methods`. For example,
+`{"producers": {"camera": "devices[*].key", "meter": "sensors[*].key"}, "methods": {"record": "logs[*].key"}, "status": "required"}`
+defines both `camera.record` and `meter.record`. Use `id_groups` separately to
+specify which namespaces share allocated IDs.
+
 ## Standalone Usage
 
 Install the generator from this repository:
