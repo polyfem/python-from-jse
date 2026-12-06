@@ -108,6 +108,20 @@ class IdRelationshipRulesTests(unittest.TestCase):
         self.assertEqual(1, len(required))
         self.assertEqual("entity.output", required[0]["builder_api"])
 
+    def test_shared_rules_preserve_status_and_reject_conflicting_methods(self):
+        rules = import_id_relationships()
+        shared = {"producers": {"camera": "devices[*].key", "meter": "sensors[*].key"},
+                  "methods": {"record": "logs[*].key", "mute": "muted[*].key"}, "status": "supported_later"}
+        bindings = rules.relationships_by_builder_api([shared])
+        self.assertEqual({"camera.record", "camera.mute", "meter.record", "meter.mute"}, set(bindings))
+        self.assertEqual("sensors[*].key", bindings["meter.record"]["producer"])
+        self.assertEqual("muted[*].key", bindings["camera.mute"]["consumer"])
+        self.assertEqual({"supported_later"}, {row["status"] for row in bindings.values()})
+        with self.assertRaisesRegex(ValueError, "duplicate.*camera.record"):
+            rules.relationships_by_builder_api([shared, bindings["camera.record"]])
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            rules.validate_id_relationships([{**shared, "methods": {}}])
+
 
 if __name__ == "__main__":
     unittest.main()

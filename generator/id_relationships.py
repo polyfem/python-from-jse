@@ -12,12 +12,39 @@ REQUIRED_RELATIONSHIP_FIELDS = (
 ALLOWED_STATUSES = {"required", "supported_later"}
 
 
+def _expand_shared_methods(relationships):
+    for row in relationships:
+        if not isinstance(row, dict) or "producers" not in row:
+            yield row
+            continue
+
+        producers = row["producers"]
+        methods = row.get("methods")
+        if not isinstance(producers, dict) or not producers or not isinstance(methods, dict) or not methods:
+            raise ValueError("Shared relationships require non-empty producers and methods mappings")
+        if {"namespace", "producer", "consumer", "builder_api"}.intersection(row):
+            raise ValueError("Shared relationships cannot also declare a single relationship")
+        if any(not isinstance(name, str) or not name.isidentifier() for name in methods):
+            raise ValueError("Shared method names must be valid identifiers")
+
+        common = {key: value for key, value in row.items() if key not in ("producers", "methods")}
+        for namespace, producer in producers.items():
+            for method, consumer in methods.items():
+                yield {
+                    **common,
+                    "namespace": namespace,
+                    "producer": producer,
+                    "consumer": consumer,
+                    "builder_api": f"{namespace}.{method}",
+                }
+
+
 def validate_id_relationships(relationships):
     if not isinstance(relationships, list):
         raise ValueError("id relationships must be a list")
 
     validated = []
-    for index, relationship in enumerate(relationships):
+    for index, relationship in enumerate(_expand_shared_methods(relationships)):
         if not isinstance(relationship, dict):
             raise ValueError(f"id relationship {index} must be an object")
 
@@ -64,6 +91,11 @@ def parse_relationship_config(config, rules=None):
             if rules.get("id_groups") and rules["id_groups"] != groups:
                 raise ValueError("Conflicting id_groups in --overrides and --relationships")
             rules["id_groups"] = groups
+        if "whole_selections" in config:
+            namespaces = config["whole_selections"]
+            if not isinstance(namespaces, list) or not all(isinstance(ns, str) for ns in namespaces):
+                raise ValueError("whole_selections must be a list of namespaces")
+            rules["whole_selections"] = namespaces
         config = config.get("relationships")
     return validate_id_relationships(config), rules
 

@@ -574,13 +574,12 @@ class GeneratorUnitTests(unittest.TestCase):
         ])
 
         generated = generator.generated_class_text(root)
-        self.assertIn("if item in self._box:", generated)
-        self.assertNotIn("if item in self._list:", generated)
-
         generated_module = module_from_generated_text(generated)
-        selection = generated_module.Root.Selection(box=[1.0, 2.0, 3.0])
+        box = [1.0, 2.0, 3.0]
+        selection = generated_module.Root.Selection(box=box)
         selection.box_remove(2.0)
 
+        self.assertEqual(box, [1.0, 3.0])
         self.assertEqual({"box": [1.0, 3.0]}, selection.as_dict())
 
     def test_empty_file_default_is_treated_as_unset(self):
@@ -842,8 +841,8 @@ class GeneratorUnitTests(unittest.TestCase):
         )
 
         generated = generator.generated_class_text(root)
-        self.assertIn("class Object1(object):", generated)
-        self.assertIn("class Object2(object):", generated)
+        self.assertIn("class Object1(", generated)
+        self.assertIn("class Object2(", generated)
         self.assertIn("class_check(value, [self.Object1, self.Object2])", generated)
 
         generated_module = module_from_generated_text(generated)
@@ -966,8 +965,8 @@ class GeneratorUnitTests(unittest.TestCase):
 
         generated = generator.generated_class_text(root)
 
-        self.assertIn("class TendDt(object):", generated)
-        self.assertIn("class TimeStepsDt(object):", generated)
+        self.assertIn("class TendDt(", generated)
+        self.assertIn("class TimeStepsDt(", generated)
         self.assertNotIn("Object1 = TendDt", generated)
         self.assertNotIn("Object2 = TimeStepsDt", generated)
 
@@ -1025,8 +1024,8 @@ class GeneratorUnitTests(unittest.TestCase):
 
         generated = generator.generated_class_text(root)
 
-        self.assertIn("class StiffnessRatio(object):", generated)
-        self.assertIn("class Stiffness(object):", generated)
+        self.assertIn("class StiffnessRatio(", generated)
+        self.assertIn("class Stiffness(", generated)
         self.assertNotIn("Item = StiffnessRatio", generated)
         self.assertNotIn("Object2 = Stiffness", generated)
 
@@ -1108,14 +1107,14 @@ class GeneratorUnitTests(unittest.TestCase):
 
         generated = generator.generated_class_text(root)
         mooney_block = generated[
-            generated.index("        class MooneyRivlin(object):"):
+            generated.index("        class MooneyRivlin("):
         ]
 
-        self.assertIn("class C1(object):", mooney_block)
-        self.assertIn("class K(object):", mooney_block)
-        self.assertNotIn("class Id(object):", mooney_block)
-        self.assertIn("class Rho(object):", mooney_block)
-        self.assertNotIn("class ValueWithUnit(object):", mooney_block)
+        self.assertIn("class C1(", mooney_block)
+        self.assertIn("class K(", mooney_block)
+        self.assertNotIn("class Id(", mooney_block)
+        self.assertIn("class Rho(", mooney_block)
+        self.assertNotIn("class ValueWithUnit(", mooney_block)
 
         generated_module = module_from_generated_text(generated)
         material = generated_module.Root.Materials.MooneyRivlin(
@@ -1194,9 +1193,9 @@ class GeneratorUnitTests(unittest.TestCase):
         self.assertIn("item", list_variant._optional)
 
         generated = generator.generated_class_text(root)
-        self.assertNotIn("class Object4(object):", generated)
-        self.assertIn("class List(object):", generated)
-        self.assertIn("class Item(object):", generated)
+        self.assertNotIn("class Object4(", generated)
+        self.assertIn("class List(", generated)
+        self.assertIn("class Item(", generated)
         self.assertIn("class_check(value, [int, str, list, self.List])", generated)
 
         generated_module = module_from_generated_text(generated)
@@ -1497,9 +1496,9 @@ class GeneratorUnitTests(unittest.TestCase):
         self.assertIn("object2", rhs.get_optional("item")._optional)
 
         generated = generator.generated_class_text(root)
-        self.assertIn("class Item(object):", generated)
+        self.assertIn("class Item(", generated)
         self.assertNotIn("self.ValueWithUnit", generated)
-        self.assertNotIn("class ValueWithUnit(object):", generated)
+        self.assertNotIn("class ValueWithUnit(", generated)
 
         generated_module = module_from_generated_text(generated)
         rhs = generated_module.Root.Rhs(

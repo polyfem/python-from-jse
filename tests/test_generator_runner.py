@@ -25,6 +25,51 @@ from tests.generator_test_helpers import (
 
 
 class GeneratorRunnerTests(unittest.TestCase):
+    def test_backend_export_uses_project_paths_and_included_schema_defaults(self):
+        runner = import_runner("generate_backend_export")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            schema = folder / "schema.json"
+            schema.write_text(json.dumps([
+                {"pointer": "/", "type": "object"},
+                {"pointer": "/groups", "type": "list"},
+                {"pointer": "/groups/*", "type": "object"},
+                {"pointer": "/groups/*/key", "type": "int"},
+                {"pointer": "/groups/*/scores", "type": "list"},
+                {"pointer": "/groups/*/scores/*", "type": "int"},
+                {"pointer": "/opts", "type": "include", "spec_file": "opts.json"},
+            ]), encoding="utf-8")
+            options = folder / "opts.json"
+            rules = folder / "export.json"
+            rules.write_text(json.dumps({
+                "unwrap_singletons": ["/groups/*/scores"],
+                "unwrap_singletons_without": {"/groups": "key"},
+                "omit_defaults": {"/opts": ["level"]},
+                "omit_empty_objects": ["/opts"],
+            }), encoding="utf-8")
+            output = folder / "generated_class.py"
+            args = ["--schema-file", str(schema), "--backend-export", str(rules),
+                    "--output-file", str(output), "--api-output-file", str(folder / "generated_api.py")]
+            for default in (3, 4):
+                options.write_text(json.dumps([
+                    {"pointer": "/", "type": "object"},
+                    {"pointer": "/level", "type": "int", "default": default},
+                ]), encoding="utf-8")
+                self.assertEqual(0, runner.main(args))
+                export = module_from_generated_text(output.read_text(encoding="utf-8")).apply_backend_export
+                untagged = {"groups": [{"scores": [8]}], "opts": {"level": default}}
+                export(untagged)
+                self.assertEqual({"groups": {"scores": 8}}, untagged)
+                tagged = {"groups": [{"key": 7}], "opts": {"level": -1}}
+                export(tagged)
+                self.assertEqual({"groups": [{"key": 7}], "opts": {"level": -1}}, tagged)
+
+            previous = output.read_bytes()
+            rules.write_text('{"omit_defaults": {"/opts": ["removed"]}}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "/opts/removed"):
+                runner.main(args)
+            self.assertEqual(previous, output.read_bytes())
+
     def test_default_paths_target_standalone_example_and_generated_dir(self):
         generator = import_generator("json_to_tree_default_standalone_outputs")
 
@@ -308,6 +353,7 @@ class GeneratorRunnerTests(unittest.TestCase):
             manifest_dir = tmp_path / "manifests"
             relationships_path = tmp_path / "relationships.json"
             aliases_path = tmp_path / "api_aliases.json"
+            relationships_path.write_text("[]", encoding="utf-8")
             aliases_path.write_text('{"api_aliases": []}', encoding="utf-8")
             with mock.patch.object(runner, "generate") as generate_mock:
                 with mock.patch.object(runner, "write_builder_api_manifest") as builder_manifest_mock:
@@ -382,6 +428,7 @@ class GeneratorRunnerTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            (tmp_path / "relationships.json").write_text("[]", encoding="utf-8")
             (tmp_path / "api_aliases.json").write_text(
                 '{"api_aliases": []}',
                 encoding="utf-8",

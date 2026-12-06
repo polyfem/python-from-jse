@@ -80,6 +80,10 @@ class ModelBuilderTests(unittest.TestCase):
 
     def test_selection_helpers_follow_named_variants_in_relationship_producer(self):
         rels = self.root / "relationships.json"
+        overrides = self.root / "overrides.json"
+        overrides.write_text(json.dumps({
+            "builder": {"handle_scopes": {"Station": [None, "tag"], "SavedRecord": ["tag"]}},
+        }), encoding="utf-8")
         for field, variant, argument in [("regions", "Band", "width"), ("zones", "Arc", "radius")]:
             pointer = f"/sites/*/{field}"
             schema = [
@@ -91,22 +95,87 @@ class ModelBuilderTests(unittest.TestCase):
                 {"pointer": pointer + "/*/key", "type": "int"},
                 {"pointer": pointer + "/*/" + argument, "type": "float"},
                 {"pointer": "/saved", "type": "list"},
-                {"pointer": "/saved/*", "type": "object", "type_name": "Record", "required": ["key"]},
+                {"pointer": "/saved/*", "type": "object", "type_name": "Record", "required": ["key"], "optional": ["note"]},
                 {"pointer": "/saved/*/key", "type": "int"},
+                {"pointer": "/saved/*/note", "type": "string"},
             ]
             self.schema.write_text(json.dumps(schema), encoding="utf-8")
             rels.write_text(json.dumps([{
                 "namespace": "tag", "producer": f"sites[*].{field}", "consumer": "saved[*].key",
                 "builder_api": "tag.save", "status": "required",
             }]), encoding="utf-8")
-            self.generate("--relationships", rels)
-            manifest = json.loads((self.out / "builder_api_manifest.json").read_text())
+            manifest_dir = self.out if variant == "Band" else self.root / "metadata"
+            self.generate("--relationships", rels, "--manifest-dir", manifest_dir, "--overrides", overrides)
+            manifest = json.loads((manifest_dir / "builder_api_manifest.json").read_text())
             name = "tag_" + variant.lower()
             self.assertEqual({name}, set(manifest["selection_rules"]))
             rule = manifest["selection_rules"][name]
             self.assertEqual(field, rule["field"])
             self.assertEqual({"key", argument}, set(rule["allowed_fields"]))
             self.assertEqual({"tag": "tag"}, manifest["namespaces"])
+            exported = self.probe(
+                "import json, generated_api as api\n"
+                "from handle_methods import StationMethods, SavedRecordMethods\n"
+                "from unittest import TestCase\n"
+                "assert StationMethods.save is SavedRecordMethods.save\n"
+                f"assert callable(StationMethods.{name}) and not hasattr(SavedRecordMethods, {name!r})\n"
+                "model = api.model()\n"
+                f"station = model.station({field}=[{{'key': 7, '{argument}': 1}}])\n"
+                f"TestCase().assertRaises(TypeError, station.{name}, unknown=2)\n"
+                f"station.{name}({argument}=2).save(note='west')\n"
+                f"station.{name}({argument}=2).save(note='west')\n"
+                f"model.station().{name}({argument}=2).save(note='east')\n"
+                "print(json.dumps(model.config().as_dict()))"
+            )
+            self.assertEqual(exported, {
+                "sites": [{field: [{"key": 7, argument: 1}, {"key": 8, argument: 2}]},
+                          {field: [{"key": 9, argument: 2}]}],
+                "saved": [{"key": 8, "note": "west"}, {"key": 9, "note": "east"}],
+            })
+            mixed = self.probe(
+                "import json, generated_api as api\n"
+                "model = api.model()\n"
+                "station = model.station()\n"
+                f"model.sites([api.station({field}=[{{'key': 12, '{argument}': 1}}])])\n"
+                f"station.{name}({argument}=2).save(note='west')\n"
+                "print(json.dumps(model.config().as_dict()))"
+            )
+            self.assertEqual(mixed["sites"], [{field: [{"key": 12, argument: 1}]}, {field: [{"key": 13, argument: 2}]}])
+            self.assertEqual(mixed["saved"], [{"key": 13, "note": "west"}])
+
+    def test_whole_selection_uses_the_configured_producer_and_consumer_key(self):
+        self.schema.write_text(json.dumps([
+            {"pointer": "/", "type": "object", "optional": ["sites", "notes"]},
+            {"pointer": "/sites", "type": "list"},
+            {"pointer": "/sites/*", "type": "object", "type_name": "Station", "optional": ["zone"]},
+            {"pointer": "/sites/*/zone", "type": "int"},
+            {"pointer": "/notes", "type": "list"},
+            {"pointer": "/notes/*", "type": "object", "type_name": "Note", "required": ["key"]},
+            {"pointer": "/notes/*/key", "type": "int"},
+        ]), encoding="utf-8")
+        relationships = self.root / "relationships.json"
+        config = {"whole_selections": ["tag"], "relationships": [{
+            "namespace": "tag", "producer": "sites[*].zone", "consumer": "notes[*].key",
+            "builder_api": "tag.save", "status": "required",
+        }]}
+        relationships.write_text(json.dumps(config), encoding="utf-8")
+        self.generate("--relationships", relationships)
+        result = self.probe(
+            "import inspect, json, generated_api as api\n"
+            "model = api.model()\n"
+            "station = model.station()\n"
+            "assert tuple(inspect.signature(station.tag_all).parameters) == ('key',)\n"
+            "station.tag_all(key=7).save({})\n"
+            "assert station.tag_all().selection_ref.backend_id == 7\n"
+            "print(json.dumps(model.config().as_dict()))"
+        )
+        self.assertEqual({"sites": [{"zone": 7}], "notes": [{"key": 7}]}, result)
+        del config["whole_selections"]
+        relationships.write_text(json.dumps(config), encoding="utf-8")
+        self.generate("--relationships", relationships)
+        self.assertFalse(self.probe(
+            "import json, generated_api as api; print(json.dumps(hasattr(api.model().station(), 'tag_all')))"
+        ))
 
     def test_project_section_hook_follows_the_spec_without_importing_the_adapter(self):
         self.out.mkdir()
@@ -129,17 +198,86 @@ class ModelBuilderTests(unittest.TestCase):
             "import json, generated_api as api; print(json.dumps(hasattr(api.model(), 'temperature')))"
         ))
 
+    def test_item_factories_use_the_container_or_variant_signature(self):
+        self.schema.write_text(json.dumps([
+            {"pointer": "/", "type": "object", "optional": ["sensors"]},
+            {"pointer": "/sensors", "type": "list"},
+            {"pointer": "/sensors/*", "type": "object", "type_name": "Indoor", "optional": ["room"]},
+            {"pointer": "/sensors/*/room", "type": "string"},
+            {"pointer": "/sensors/*", "type": "object", "type_name": "Outdoor", "optional": ["zone"]},
+            {"pointer": "/sensors/*/zone", "type": "string"},
+        ]))
+        self.out.mkdir()
+        (self.out / "adapter.py").write_text(
+            "from typing import Callable, TypeAlias\n"
+            "class Builder:\n"
+            "    _item_sensors_signature: TypeAlias = Callable[[], str]\n"
+            "    _item_sensors_outdoor_signature: TypeAlias = Callable[[], int]\n"
+            "    def __init__(self, api): pass\n"
+            "    def _item_sensors(self, name, /): return 42 if name == 'outdoor' else name\n"
+        )
+        config = self.root / "builder.json"
+        config.write_text(json.dumps({"builder": {"base": "adapter.Builder", "source_root": "out"}}))
+        self.generate("--overrides", config)
+        source = (self.out / "generated_api.py").read_text(encoding="utf-8")
+        for name, signature in [("indoor", "_item_sensors_signature"), ("outdoor", "_item_sensors_outdoor_signature")]:
+            self.assertIn(f'{name} = _typing.cast("_BaseModelBuilder.{signature}"', source)
+        self.assertEqual(["indoor", 42], self.probe(
+            "import json, generated_api as api; print(json.dumps([api.model().indoor(), api.model().outdoor()]))"
+        ))
+
+    def test_item_return_rule_drives_signatures_and_runtime(self):
+        self.schema.write_text(json.dumps([
+            {"pointer": "/", "type": "object", "optional": ["sensors"]},
+            {"pointer": "/sensors", "type": "list"},
+            *[{"pointer": "/sensors/*", "type": "object", "type_name": name,
+               "optional": ["remote", "key", "channel"]} for name in ("Indoor", "Outdoor")],
+            {"pointer": "/sensors/*/remote", "type": "bool"},
+            {"pointer": "/sensors/*/key", "type": "int"},
+            {"pointer": "/sensors/*/channel", "type": "int"},
+        ]))
+        self.out.mkdir()
+        (self.out / "adapter.py").write_text(
+            "class Sensor: pass\nclass Group: pass\n"
+            "class Builder:\n"
+            "    def __init__(self, api): pass\n"
+            "    def _item_sensors(self, name, **fields):\n"
+            "        from handle_methods import sensors_return_kind\n"
+            "        kind = sensors_return_kind(name, fields)\n"
+            "        return None if kind is None else globals()[kind]()\n"
+        )
+        rule = {"flag": "remote",
+                "false": {"field": "key", "missing": "Sensor", "positive_int": "Sensor", "other": "Group"},
+                "true": {"field": "channel", "missing": {"default": "Group", "outdoor": None},
+                         "positive_int": "Sensor", "other": None}}
+        config = self.root / "builder.json"
+        for outdoor in (None, "Sensor"):
+            rule["true"]["missing"]["outdoor"] = outdoor
+            config.write_text(json.dumps({"builder": {"base": "adapter.Builder", "source_root": "out",
+                                                      "item_returns": {"sensors": rule}}}))
+            self.generate("--overrides", config)
+            source = (self.out / "generated_api.py").read_text()
+            arg = "_project_handles.Sensor" if outdoor else "None"
+            self.assertIn(f'outdoor = _typing.cast("_SensorsFactory[{arg}]"', source)
+            self.assertEqual(7, source.count("@_typing.overload"))
+            self.assertEqual(["Sensor", "Group", "Group", outdoor or "NoneType", "Sensor", "NoneType"], self.probe(
+                "import json, generated_api as api\nm = api.model()\n"
+                "items = [m.indoor(), m.indoor(key=-5), m.indoor(remote=True), m.outdoor(remote=True), "
+                "m.outdoor(remote=True, channel=8), m.outdoor(remote=True, channel=-5)]\n"
+                "print(json.dumps([type(item).__name__ for item in items]))"
+            ))
+
     def test_alias_file_shortcuts_and_relationship_file_groups(self):
         aliases = self.root / "api_aliases.json"
         aliases.write_text(json.dumps({"api_aliases": [], "shortcuts": {"temperature": ["reading"]}}))
         rels = self.root / "relationships.json"
-        members = ["sensor", "probe"]
+        producers = {"sensor": "tests", "probe": "temperature.reading"}
         config = {
-            "id_groups": {"devices": {"members": members, "same_methods": True}, "reserved": {}},
+            "id_groups": {"devices": {"members": list(producers), "same_methods": True}, "reserved": {}},
             "relationships": [
-                {"namespace": name, "producer": "tests", "consumer": "temperature.reading",
+                {"namespace": name, "producer": source, "consumer": "temperature.reading",
                  "builder_api": name + ".sample", "status": "required"}
-                for name in members
+                for name, source in producers.items()
             ],
         }
         rels.write_text(json.dumps(config))
@@ -149,6 +287,13 @@ class ModelBuilderTests(unittest.TestCase):
         ))
         metadata = json.loads((self.out / "builder_api_manifest.json").read_text())
         self.assertEqual({"sensor": "devices", "probe": "devices", "reserved": "reserved"}, metadata["namespaces"])
+
+        handles = (self.out / "handle_methods.py").read_bytes()
+        shared = {"producers": producers, "methods": {"sample": "temperature.reading"}, "status": "required"}
+        rels.write_text(json.dumps({**config, "relationships": [shared]}))
+        self.generate("--api-aliases", aliases, "--relationships", rels)
+        self.assertEqual(metadata, json.loads((self.out / "builder_api_manifest.json").read_text()))
+        self.assertEqual(handles, (self.out / "handle_methods.py").read_bytes())
 
         config["relationships"][1]["builder_api"] = "probe.other"
         rels.write_text(json.dumps(config))

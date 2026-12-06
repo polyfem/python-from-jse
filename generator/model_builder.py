@@ -1,7 +1,10 @@
 """Generate metadata for explicitly configured builder relationships."""
 
 import json
+import keyword
 from pathlib import Path
+
+from generator.item_returns import compile_item_returns
 
 from generator.id_relationships import (
     consumer_root_sections,
@@ -64,8 +67,10 @@ def builder_api_manifest_from_inputs(
         )
 
     scopes = rules.get("helpers", [])
-    helper_rules = selection_helper_rules_from_manifest(class_tree_manifest, relationships)
-    extras = {}
+    helper_rules = selection_helper_rules_from_manifest(
+        class_tree_manifest, relationships, whole_selections=rules.get("whole_selections", ()),
+    )
+    extras = {key: rules[key] for key in ("handle_scopes", "shareable_namespaces") if key in rules}
     if scopes:
         for scope in scopes:
             extras[scope + "_methods"] = sorted(methods_by_scope.get(scope, []))
@@ -82,6 +87,22 @@ def builder_api_manifest_from_inputs(
     if groups:
         extras["namespaces"] = groups
 
+    sources = {(item["producer"], item["namespace"]) for item in relationships}
+    for group, options in rules.get("id_groups", {}).items():
+        if "producer" in options:
+            from validators.id_relationships import ClassTreeIndex
+            path = options["producer"]
+            if not ClassTreeIndex(class_tree_manifest).resolve_path(path).exists:
+                raise ValueError(f"Unknown ID producer path: {path}")
+            members = options.get("members", [group])
+            if len(members) != 1:
+                raise ValueError(f"Standalone producer {path} needs a single namespace")
+            sources.add((path, members[0]))
+    if sources:
+        extras["id_sources"] = [
+            {"producer": path, "namespace": namespace} for path, namespace in sorted(sources)
+        ]
+
     return {
         "version": 1,
         "model_entry": model_entry,
@@ -95,19 +116,23 @@ def builder_api_manifest_from_inputs(
     }
 
 
-def selection_helper_rules_from_manifest(manifest, relationships):
-    """Match a named producer variant to the ID field referenced by its consumer."""
+def selection_helper_rules_from_manifest(manifest, relationships, *, whole_selections=()):
+    """Derive variant and whole-selection helpers from their ID producers."""
     variants = {}
     for entry in manifest:
         if "variant" in entry:
             variants.setdefault(entry["schema_path"], []).append(entry)
 
     sources = set()
+    whole_targets = {namespace: set() for namespace in whole_selections}
     for relationship in relationships:
         scope, _ = _split_builder_api(relationship["builder_api"])
-        if scope == relationship["namespace"]:
-            id_field = relationship["consumer"].rsplit(".", 1)[-1]
+        namespace = relationship["namespace"]
+        id_field = relationship["consumer"].rsplit(".", 1)[-1]
+        if scope == namespace:
             sources.add((scope, relationship["producer"], id_field))
+        if namespace in whole_targets:
+            whole_targets[namespace].add((relationship["producer"], id_field))
 
     result = {}
     for scope, producer, id_field in sorted(sources):
@@ -120,6 +145,7 @@ def selection_helper_rules_from_manifest(manifest, relationships):
             rule = {
                 "namespace": scope,
                 "field": field,
+                "id_field": id_field,
                 "allowed_fields": entry["params"],
                 "class_path": entry["class_path"],
             }
@@ -127,6 +153,22 @@ def selection_helper_rules_from_manifest(manifest, relationships):
             previous = result.setdefault(name, rule)
             if previous["field"] != field or set(previous["allowed_fields"]) != set(entry["params"]):
                 raise ValueError(f"Conflicting definitions for {name}: {previous['class_path']} and {entry['class_path']}")
+    for namespace, targets in whole_targets.items():
+        if len(targets) != 1:
+            raise ValueError(f"Whole selection {namespace!r} needs one producer and ID field")
+        producer, key = targets.pop()
+        name = f"{namespace}_all"
+        if name in result:
+            raise ValueError(f"Conflicting selection helper {name!r}")
+        if not key.isidentifier() or keyword.iskeyword(key) or key in ("self", "same_as"):
+            raise ValueError(f"Invalid whole-selection ID parameter: {key!r}")
+        result[name] = {
+            "namespace": namespace,
+            "field": producer.rsplit(".", 1)[-1].removesuffix("[*]"),
+            "id_field": key,
+            "allowed_fields": [key],
+            "whole": True,
+        }
     return result
 
 
@@ -142,3 +184,55 @@ def _sorted_values(mapping):
         key: sorted(values)
         for key, values in sorted(mapping.items())
     }
+
+
+def handle_methods_text(manifest, *, item_returns=None):
+    """Emit ordinary handle methods. Projects supply the two operation handlers."""
+    lines = ['"""Handle methods generated from builder rules."""', ""]
+    groups = {}
+    scopes = manifest.get("methods_by_scope", {})
+    selection_rules = manifest.get("selection_rules", {})
+    whole = {name: rule for name, rule in selection_rules.items() if rule.get("whole")}
+    entries = [(None, sorted(selection_rules))]
+    entries.extend(sorted(scopes.items()))
+    for index, (scope, names) in enumerate(entries):
+        cls = "SelectionHelpers" if scope is None else f"BindingMethods{index}"
+        lines.extend(["", f"class {cls}:"])
+        if not names:
+            lines.append("    pass")
+        for name in names:
+            if not name.isidentifier() or name.startswith("_") or keyword.iskeyword(name):
+                raise ValueError(f"Invalid handle method name: {name!r}")
+            if scope is None and name in whole:
+                rule = whole[name]
+                params = [rule["id_field"]]
+                if rule["namespace"] in manifest.get("shareable_namespaces", ()):
+                    params.append("same_as")
+                signature = ", ".join(f"{param}=None" for param in params)
+                fields = ", ".join(f"{param!r}: {param}" for param in params)
+                lines.extend([f"    def {name}(self, *, {signature}):",
+                              f"        return self._select({name!r}, {{{fields}}}, append=False)", ""])
+            elif scope is None:
+                lines.extend([f"    def {name}(self, *, append=True, **fields):",
+                              f"        return self._select({name!r}, fields, append=append)", ""])
+            else:
+                api = f"{scope}.{name}"
+                lines.extend([f"    def {name}(self, *args, **kwargs):",
+                              f"        return self._apply_binding({api!r}, args, kwargs)", ""])
+        groups[scope] = cls
+    handle_scopes = manifest.get("handle_scopes", {})
+    for handle, layout in handle_scopes.items():
+        if not handle.isidentifier() or keyword.iskeyword(handle):
+            raise ValueError(f"Invalid handle class name: {handle!r}")
+        bases = ", ".join(groups[scope] for scope in layout if scope in groups) or "object"
+        lines.extend(["", f"class {handle}Methods({bases}):", "    pass", ""])
+    lines.extend(["", "METHOD_GROUPS = {"])
+    lines.extend(f"    {scope!r}: {cls}," for scope, cls in groups.items())
+    lines.extend(["}", ""])
+    lines.append(f"HANDLE_SCOPES = {handle_scopes!r}")
+    lines.append(f"WHOLE_SELECTION_RULES = {whole!r}")
+    lines.append(f"SHAREABLE_NAMESPACES = {tuple(manifest.get('shareable_namespaces', ()))!r}\n")
+    for section, rule in (item_returns or {}).items():
+        _, _, selector = compile_item_returns(section, rule)
+        lines.extend(["", selector, ""])
+    return "\n".join(lines)

@@ -1,8 +1,10 @@
 """Run the generated class/API generator with optional maintainer overrides."""
 
 import argparse
+import shutil
 import tempfile
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -30,7 +32,8 @@ from validators.api_aliases import (  # noqa: E402
     check_files as check_api_aliases_files,
 )
 from generator.publication import publish  # noqa: E402
-from generator.model_builder import DEFAULT_MODEL_ENTRY, write_builder_api_manifest  # noqa: E402
+from generator.id_relationships import load_id_relationships  # noqa: E402
+from generator.model_builder import DEFAULT_MODEL_ENTRY, handle_methods_text, write_builder_api_manifest  # noqa: E402
 
 
 def parse_args(argv=None):
@@ -59,6 +62,11 @@ def parse_args(argv=None):
         "--overrides",
         default=None,
         help="Optional maintainer-authored generator_overrides.json path.",
+    )
+    parser.add_argument(
+        "--backend-export",
+        type=Path,
+        help="Optional backend JSON export rules. Defaults are resolved from the input schema.",
     )
     parser.add_argument(
         "--include-spec-dir",
@@ -134,7 +142,7 @@ def main(argv=None):
         staged.api_output_file = stage / "api.py"
         staged.manifest_dir = stage
         staged.builder_api_manifest = stage / "builder_api_manifest.json"
-        result = generate_checked(staged)
+        result = generate_checked(staged, manifest_reference=_manifest_reference(args))
         if result:
             return result
         publish(stage, args.output_file, args.api_output_file, manifest_dir, args.builder_api_manifest)
@@ -142,11 +150,30 @@ def main(argv=None):
     return 0
 
 
-def generate_checked(args):
+def _manifest_reference(args):
+    path = (args.builder_api_manifest or _manifest_dir(args) / "builder_api_manifest.json").resolve()
+    try:
+        return Path(os.path.relpath(path, Path(args.api_output_file).resolve().parent)).as_posix()
+    except ValueError:  # Output and manifest can live on different Windows drives.
+        return path.as_posix()
+
+
+def generate_checked(args, *, manifest_reference=None):
     generator_overrides = merged_generator_overrides(
         args.overrides,
         None if args.skip_api_aliases else args.api_aliases,
     )
+    if args.backend_export is not None:
+        generator_overrides["backend_export"] = json.loads(args.backend_export.read_text(encoding="utf-8"))
+    builder = generator_overrides.get("builder", {})
+    owners = []
+    if args.relationships is not None and not builder.get("base"):
+        for relation in load_id_relationships(args.relationships, statuses={"required"}):
+            owner = relation["producer"].rpartition(".")[0]
+            if owner.endswith("[*]") and "." not in owner:
+                owners.append(owner[:-3])
+        if owners:
+            generator_overrides["builder"] = {**builder, "selection_owners": sorted(set(owners))}
     generate(
         schema_file=args.schema_file,
         output_file=args.output_file,
@@ -156,21 +183,25 @@ def generate_checked(args):
         include_spec_dirs=args.include_spec_dir,
     )
     manifest_dir = _manifest_dir(args)
-    builder = generator_overrides.get("builder", {})
     if args.relationships is not None or builder:
         builder_api_manifest_path = (
             args.builder_api_manifest
             if args.builder_api_manifest is not None
             else manifest_dir / "builder_api_manifest.json"
         )
-        write_builder_api_manifest(
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(GENERATOR_DIR / "relationship_store.py", manifest_dir / "relationship_store.py")
+        manifest = write_builder_api_manifest(
             args.relationships,
             manifest_dir / "class_tree_manifest.json",
             builder_api_manifest_path,
             model_entry=args.model_entry,
             rules=builder,
         )
-
+        methods = handle_methods_text(manifest, item_returns=builder.get("item_returns"))
+        if owners:
+            methods += f"\nBUILDER_MANIFEST_PATH = {manifest_reference or _manifest_reference(args)!r}\n"
+        (manifest_dir / "handle_methods.py").write_text(methods, encoding="utf-8")
 
     if args.relationships is not None and not args.skip_id_relationship_check:
         issues = check_id_relationship_files(

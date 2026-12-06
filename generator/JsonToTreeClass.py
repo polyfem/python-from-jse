@@ -1,5 +1,6 @@
 import ast
 import importlib.util
+import inspect
 import json
 import keyword
 from pathlib import Path
@@ -19,6 +20,7 @@ def _load_local_symbol(module_name, symbol_name):
 
 
 expand_api_aliases = _load_local_symbol("api_aliases", "expand_api_aliases")
+compile_item_returns = _load_local_symbol("item_returns", "compile_item_returns")
 
 def py_identifier(value):
     name = re.sub(r"\W+", "_", str(value)).strip("_")
@@ -126,6 +128,7 @@ class ClassGenerator(object):
         self._inner_classes = []
         self._check_required = []
         self._enums = []
+        self._typed_fields = []
         self._field_names = {}
         self._field_name_counts = {}
 
@@ -313,6 +316,7 @@ class ClassGenerator(object):
         python_type = node.type if node.type != "string" else "str"
         name = self.field_name(node)
         class_name = py_class_name(node.name)
+        nested_type = f"self.__class__.{class_name}" if name == class_name else f"self.{class_name}"
         child = node
         for value in node._optional.values():
             child = value
@@ -339,7 +343,7 @@ class ClassGenerator(object):
                 f'{name}: Optional["{path}"] = None'
             )
             self._init_body.append(
-                f'self._{name} = type_check({name}, self.{class_name}) if isinstance({name}, self.{class_name}) else self.{class_name}({name}) if {name} is not None else None'
+                f'self._{name} = type_check({name}, {nested_type}) if isinstance({name}, {nested_type}) else {nested_type}({name}) if {name} is not None else None'
             )
             self._as_dict.append(
                 f'"{node.name}": self._{name}.as_dict() if self._{name} is not None else None,'
@@ -349,7 +353,7 @@ class ClassGenerator(object):
                 f'{name}: Optional["{path}"] = None'
             )
             self._init_body.append(
-                f'self._{name} = type_check({name}, self.{class_name}) if {name} is not None else None'
+                f'self._{name} = type_check({name}, {nested_type}) if {name} is not None else None'
             )
             self._as_dict.append(
                 f'"{node.name}": self._{name}.as_dict() if self._{name} is not None else None,'
@@ -380,20 +384,18 @@ class ClassGenerator(object):
         elif node.type == "string" and len(node._optional) > 0:
             self.set_enum(node)
             default = "_UNSET" if node.has_default else self.default_literal(node, python_type)
-            self._init_input.append(
-                f'{name}: "{class_name}" = {default}'
-            )
-            if node.has_default:
-                self._init_body.append(
-                    f'self._{name} = None if {name} is _UNSET else enum_check({name}, self.{class_name})'
-                )
+            if node.allow_string_candidates:
+                self._init_input.append(f'{name}: "str | {class_name} | list[str]" = {default}')
+                check = f"enum_or_candidates({name}, {nested_type})"
+                output = f"enum_or_candidates_value(self._{name})"
             else:
-                self._init_body.append(
-                    f'self._{name} = enum_check({name}, self.{class_name})'
-                )
-            self._as_dict.append(
-                f'"{node.name}": self._{name}.value if self._{name} is not None else None,'
-            )
+                self._init_input.append(f'{name}: "{class_name}" = {default}')
+                check = f"enum_check({name}, {nested_type})"
+                output = f"self._{name}.value if self._{name} is not None else None"
+            if node.has_default:
+                check = f"None if {name} is _UNSET else {check}"
+            self._init_body.append(f'self._{name} = {check}')
+            self._as_dict.append(f'"{node.name}": {output},')
         #For file types with extensions limit
         elif node.type == "string" and node.extensions:
             python_type = "str"
@@ -573,7 +575,7 @@ class ClassGenerator(object):
             f""" 
     @property
     def items(self):
-        return self._items
+        return self._editable_list("_items", typed_items=True)
 
     @items.setter
     def items(self, items : list):
@@ -582,20 +584,20 @@ class ClassGenerator(object):
 
     def add(self, item : object):
         ''' Add to the list '''
-        self._items.append({add_check})
+        self.items.append({add_check})
 
     def clear(self):
         '''Clear list (make empty)'''
-        self._items.clear()
+        self.items.clear()
 
     def pop(self, index=-1):
         '''Remove by index from list'''
-        return self._items.pop(index)
+        return self.items.pop(index)
 
     def remove(self, item):
         '''Safe remove specific item from list'''
-        if item in self._items:
-            self._items.remove(item) """
+        if item in self.items:
+            self.items.remove(item) """
             )
     
     def set_property_setter_polymorphic(self, node):
@@ -632,6 +634,13 @@ class ClassGenerator(object):
         python_type = node.type if node.type != "string" else "str"
         name = self.field_name(node)
         class_name = py_class_name(node.name)
+        property_name = name
+        getter = f"self._{name}"
+        nested_type = f"self.{class_name}"
+        if name == class_name and (should_generate_class_for_node(node) or (node.type == "string" and node._optional)):
+            property_name = f"_property_{name}"
+            nested_type = f"self.__class__.{class_name}"
+            self._typed_fields.append(f"    {name} = _TypedField({name}, {property_name})")
         child = node
         required_optional = ""
         doc = self.doc_text(node.doc)
@@ -655,7 +664,7 @@ class ClassGenerator(object):
             return
 
         if python_type == "object" or python_type == "polymorphic" or python_type == "list":
-            type_check_expr = f'self.{class_name}'
+            type_check_expr = nested_type
             required_optional = f"""
         \\nRequired: {list(node._required)}
         \\nOptional: {list(node._optional)}"""
@@ -664,12 +673,13 @@ class ClassGenerator(object):
 
         if node.type == "list" and len(node._optional) == 1 and child.type not in ("object", "polymorphic"):
             child_type = child.type if child.type != "string" else "str"
+            getter = f'self._editable_list("_{name}")'
             if child.type is None:
                 list_assignment = f"self._{name} = list_check(value)"
-                add_assignment = f"self._{name}.append(value)"
+                add_assignment = f"self.{name}.append(value)"
             else:
                 list_assignment = f"self._{name} = [type_check(i, {child_type}) for i in list_check(value)]"
-                add_assignment = f"self._{name}.append(type_check(value, {child_type}))"
+                add_assignment = f"self.{name}.append(type_check(value, {child_type}))"
             inside_setter = f"""{list_assignment}
 
     def {name}_add(self, value):
@@ -678,25 +688,28 @@ class ClassGenerator(object):
             
     def {name}_clear(self):
         '''Clear list (make empty)'''
-        self._{name}.clear()
+        self.{name}.clear()
 
     def {name}_pop(self, index=-1):
         '''Remove by index from list'''
-        return self._{name}.pop(index)
+        return self.{name}.pop(index)
 
     def {name}_remove(self, item):
         '''Safe remove specific item from list'''
-        if item in self._{name}:
-            self._{name}.remove(item)
+        if item in self.{name}:
+            self.{name}.remove(item)
         """
         #for strings with options
         elif is_inline_polymorphic(node):
             allowed_expr, schemas_expr = self.inline_allowed_expr(node)
             inside_setter = f"self._{name} = inline_check(value, {allowed_expr}, {schemas_expr})"
         elif node.type == "polymorphic":
-            inside_setter = f"self._{name} = type_check(value, self.{class_name}) if isinstance(value, self.{class_name}) else self.{class_name}(value)"
+            inside_setter = f"self._{name} = type_check(value, {nested_type}) if isinstance(value, {nested_type}) else {nested_type}(value)"
         elif node.type == "string" and len(node._optional) > 0:
-            inside_setter = f"self._{name} = enum_check(value, self.{class_name})"
+            check = "enum_or_candidates" if node.allow_string_candidates else "enum_check"
+            if node.allow_string_candidates:
+                getter = f'self._editable_list("_{name}")'
+            inside_setter = f"self._{name} = {check}(value, {nested_type})"
         #for file names with extensions limit
         elif node.type == "string" and node.extensions:
             inside_setter = f"self._{name} = extension_check(type_check(value, str), {node.extensions})"
@@ -710,11 +723,11 @@ class ClassGenerator(object):
         self._property_setter.append(
             f"""
     @property
-    def {name}(self):
-        return self._{name}
+    def {property_name}(self):
+        return {getter}
 
-    @{name}.setter
-    def {name}(self, value):
+    @{property_name}.setter
+    def {property_name}(self, value):
         '''
         {doc}{required_optional}
         '''
@@ -761,13 +774,14 @@ class ClassGenerator(object):
         as_dict = as_dict if node_type == "list" or node_type == "polymorphic" else "{" + as_dict + "}"
 
         result = f"""
-class {self._class_name}(object):
+class {self._class_name}(_GeneratedNode):
     '''{self._doc}'''{enums}
     def __init__(
         self,
 {init_input}
     ):
 {init_body}
+        self._watch_inputs(locals())
 {property_setter}
 
     def check_required(self):
@@ -777,6 +791,7 @@ class {self._class_name}(object):
     def as_dict(self):
         return drop_none({as_dict})
 {inner_classes}
+{chr(10).join(self._typed_fields)}
 """
         return result
 
@@ -784,6 +799,7 @@ class {self._class_name}(object):
 class JsonToTreeClass(object):
 
     def __init__(self, name):
+        self.allow_string_candidates = False
         self.inline_record = False
         self.record_helpers: dict[str, list[str]] = {}
         self.name = name
@@ -1251,6 +1267,8 @@ def default_generator_overrides():
     return {
         "version": 1,
         "schema_patches": [],
+        "backend_export": None,
+        "string_candidate_paths": [],
         "custom_api_names": [],
         "skip_auto_generated_api_names": [],
         "api_aliases": [],
@@ -1294,6 +1312,11 @@ def load_generator_overrides(overrides_file=None):
                 builder["declared_section_handlers"] = [
                     method.name for method in cls.body
                     if isinstance(method, ast.FunctionDef) and method.name.startswith("_section_")
+                ]
+                builder["item_factory_signatures"] = [
+                    member.target.id for member in cls.body
+                    if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name)
+                    and member.target.id.endswith("_signature")
                 ]
                 break
     return overrides
@@ -1800,14 +1823,16 @@ def apply_type_name_defaults(node, visited=None):
         apply_type_name_defaults(child, visited)
 
 def build_tree(schema_entries, spec_dir=None, include_dirs=None, *, excluded_paths=(), record_helpers=()):
-    root = JsonToTreeClass("root")
     schema = expand_includes(
         schema_entries,
         excluded_paths=excluded_paths,
         spec_dir=spec_dir,
         include_dirs=include_dirs,
     )
+    return _tree_from_expanded_schema(schema, excluded_paths, record_helpers)
 
+def _tree_from_expanded_schema(schema, excluded_paths, record_helpers):
+    root = JsonToTreeClass("root")
     schema = [
         filtered_entry(entry, excluded_paths)
         for entry in schema
@@ -2097,6 +2122,20 @@ def inline_as_dict(value):
         return [inline_as_dict(item) for item in value]
     return value
 
+def enum_or_candidates(value, enum):
+    if isinstance(value, list):
+        if not value:
+            raise ValueError("A candidate list must not be empty")
+        if not all(isinstance(item, str) and item for item in value):
+            raise TypeError("Candidates must be nonempty strings")
+        return list(value)
+    return enum_check(value, enum)
+
+def enum_or_candidates_value(value):
+    if isinstance(value, list):
+        return list(value)
+    return None if value is None else value.value
+
 def enum_check(value, enum):
     if value in (None, ""):
         return None
@@ -2129,7 +2168,8 @@ def type_check(variable, tp):
         raise TypeError(f"Expected type '{tp.__name__}', but got '{type(variable).__name__}'")
     return variable
 """
-    return prelude + generated_class
+    field_support = Path(__file__).with_name("field_reference.py").read_text(encoding="utf-8")
+    return prelude + "\n" + field_support + "\n" + generated_class
 
 def generated_builder_class(builder, sections, class_for_section, class_paths, export_plan):
     # Every root field is available on the builder, including primitive fields.
@@ -2147,6 +2187,40 @@ def generated_builder_class(builder, sections, class_for_section, class_paths, e
             builder_methods.append(f"    {name} = _BaseModelBuilder.{handler}\n")
             continue
         cls = class_for_section.get(section)
+        if section in builder.get("read_write_sections", ()):
+            if cls and is_structured_list_node(sections[section]):
+                builder_methods.append(f"""
+    @_typing.overload
+    def {name}(self) -> list | dict: ...
+
+    @_typing.overload
+    def {name}(self: _Builder, value: object) -> _Builder: ...
+
+    @_typing.overload
+    def {name}(self: _Builder, **fields) -> _Builder | list | dict: ...
+
+    def {name}(self, value=_NO_SECTION_VALUE, **fields):
+        if value is _NO_SECTION_VALUE:
+            if not fields:
+                return self._model_section({section!r})
+            section = _construct({cls}, **fields)
+        else:
+            if fields:
+                raise TypeError("Use either a value or keyword fields for {name}, not both")
+            items = value if isinstance(value, builtins.list) else [value]
+            section = _construct({cls}, items=items)
+        return self._set_consumer_section({section!r}, section)
+""")
+                continue
+            if not cls or sections[section].type != "object":
+                raise ValueError(f"Read/write builder section must be an object or a structured list: {section}")
+            builder_methods.append(f"""
+    def {name}(self, **fields):
+        if fields:
+            return self._set_consumer_section({section!r}, _construct({cls}, **fields))
+        return self._model_section({section!r})
+""")
+            continue
         if cls:
             signature = "*args, **kwargs"
             value = f"_construct({cls}, *args, **kwargs)"
@@ -2171,16 +2245,52 @@ def generated_builder_class(builder, sections, class_for_section, class_paths, e
         if builder.get("base") and sections[section].type in ("list", "polymorphic")
     }
     handlers.update(item_methods)
+    for section in builder.get("selection_owners", ()):
+        parent = class_for_section.get(section)
+        if parent is None or sections[section].type != "list":
+            continue
+        for entry in export_plan:
+            if entry["exported"] and entry["class_path"].rsplit(".", 1)[0] == parent:
+                name = entry["api_custom_name"] or entry["api_generated_name"]
+                if name not in sections:
+                    builder_methods.append(f"""
+    def {name}(self, **fields):
+        return self._add_owner({section!r}, {name!r}, fields)
+""")
+    signatures = set(builder.get("item_factory_signatures", ()))
+    protocols = []
+    return_signatures = {}
+    for section, rule in builder.get("item_returns", {}).items():
+        parent = class_for_section.get(section)
+        if parent not in handlers:
+            raise ValueError(f"Unknown builder item return section: {section}")
+        protocol, choices, _ = compile_item_returns(section, rule)
+        protocols.append(protocol)
+        return_signatures[parent] = choices
     for parent, handler in handlers.items():
         methods = []
         for entry in export_plan:
             owner = entry["class_path"].rsplit(".", 1)[0]
             if entry["exported"] and owner == parent:
                 name = entry["api_custom_name"] or entry["api_generated_name"]
-                methods.append(f"        {name} = _bind_item_factory(_BaseModelBuilder.{handler}, {handler!r}, {name!r})\n")
+                factory = f"_bind_item_factory(_BaseModelBuilder.{handler}, {handler!r}, {name!r})"
+                if parent in return_signatures:
+                    choices = return_signatures[parent]
+                    factory = f'_typing.cast("{choices.get(name, choices[None])}", {factory})'
+                else:
+                    for signature in (f"{handler}_{name}_signature", f"{handler}_signature"):
+                        if signature in signatures:
+                            factory = f'_typing.cast("_BaseModelBuilder.{signature}", {factory})'
+                            break
+                methods.append(f"        {name} = {factory}\n")
         if methods:
             builder_methods.append(f"\n    if hasattr(_BaseModelBuilder, {handler!r}):\n" + "".join(methods))
-    return "class ModelBuilder(_BaseModelBuilder):\n    pass\n" + "".join(builder_methods)
+    source = "class ModelBuilder(_BaseModelBuilder):\n    pass\n" + "".join(builder_methods)
+    if protocols:
+        module = builder["base"].rsplit(".", 1)[0]
+        imports = f"if _typing.TYPE_CHECKING:\n    import {module} as _project_handles"
+        source = "\n\n".join([imports, *protocols, source])
+    return source
 
 
 def generated_builder_base(builder):
@@ -2191,7 +2301,23 @@ def generated_builder_base(builder):
             if not part.isidentifier() or keyword.iskeyword(part):
                 raise ValueError(f"Invalid builder import: {base!r}")
         return f"from {module} import {symbol} as _BaseModelBuilder"
-    return """class _BaseModelBuilder:
+    if builder.get("selection_owners"):
+        return """if __package__:
+    from . import handle_methods as _handle_methods
+    from .relationship_store import RelationshipBuilder
+else:
+    import handle_methods as _handle_methods
+    from relationship_store import RelationshipBuilder
+
+class _BaseModelBuilder(RelationshipBuilder):
+    def __init__(self, api_module, **kwargs):
+        super().__init__(api_module, methods=_handle_methods, manifest_path=_handle_methods.BUILDER_MANIFEST_PATH, **kwargs)
+"""
+    # Standalone output ships without the relationship module. Embed the same collector.
+    collector = _load_local_symbol("relationship_store", "_collect_config_sections")
+    return inspect.getsource(collector) + """
+
+class _BaseModelBuilder:
     def __init__(self, api_module):
         self._api = api_module
         self._config_sections = {}
@@ -2200,11 +2326,15 @@ def generated_builder_base(builder):
         self._config_sections[name] = value
         return self
 
+    def _set_consumer_section(self, name, value):
+        return self._set_config_section(name, value)
+
+    def _model_section(self, name):
+        value = self._config_sections.get(name)
+        return {} if value is None else deepcopy(value.as_dict())
+
     def config(self, **kwargs):
-        duplicates = self._config_sections.keys() & kwargs.keys()
-        if duplicates:
-            raise TypeError(f"Configuration already set on model: {sorted(duplicates)}")
-        return self._api.config(**self._config_sections, **kwargs)
+        return self._api.config(**_collect_config_sections(self._config_sections, kwargs))
 """
 
 
@@ -2287,6 +2417,7 @@ in generated_class.py.
 """
 
 import builtins
+from copy import deepcopy
 from typing import Any
 import typing as _typing
 import sys
@@ -2299,6 +2430,7 @@ except ImportError:
 
 {base_source}
 
+_NO_SECTION_VALUE = object()
 _Builder = _typing.TypeVar("_Builder")
 _Result = _typing.TypeVar("_Result")
 _Params = _typing.ParamSpec("_Params")
@@ -2340,6 +2472,9 @@ _CLASS_TYPE_NAMES = {class_type_names_text}
 
 
 def _construct(cls, *args, **kwargs):
+    if not kwargs and len(args) == 1 and isinstance(args[0], builtins.list) and cls in _LIST_VARIANTS:
+        kwargs = {{"items": args[0]}}
+        args = ()
     if kwargs and not args and cls in _POLYMORPHIC_VARIANTS:
         variants = _POLYMORPHIC_VARIANTS[cls]
         return cls(_construct(_select_variant(kwargs, variants), **kwargs))
@@ -2348,8 +2483,13 @@ def _construct(cls, *args, **kwargs):
         if type_name is not None and "type" not in kwargs:
             kwargs = dict(kwargs)
             kwargs["type"] = type_name
+        original = kwargs
         kwargs = _wrap_kwargs(cls, kwargs)
-    return cls(*args, **kwargs)
+        node = cls(*args, **kwargs)
+        aliases = _FIELD_ALIASES.get(cls, {{}})
+        node._watch_inputs({{aliases.get(key, key): value for key, value in original.items()}}, _construct)
+        return node
+    return cls(*args)
 
 
 def _wrap_kwargs(cls, kwargs):
@@ -2377,7 +2517,7 @@ def _wrap_value(value, kind, wrapper):
 
     if kind == "list":
         if isinstance(value, builtins.list):
-            return wrapper(items=[_wrap_list_item(wrapper, item) for item in value])
+            return _construct(wrapper, items=value)
         return wrapper(items=[_wrap_list_item(wrapper, value)])
 
     if kind == "polymorphic":
@@ -2488,7 +2628,7 @@ def config(**kwargs) -> Any:
         if not callable(builder_config):
             raise TypeError("config(model=...) requires a model builder with config()")
         return builder_config(**values)
-    return _construct(Root, **_expand_config_shortcuts(values))
+    return deepcopy(_construct(Root, **_expand_config_shortcuts(values)))
 
 
 def model(**kwargs):
@@ -2541,14 +2681,24 @@ def generate_into(
         schema_entries,
         generator_overrides,
     )
-    root = build_tree(
+    expanded_schema = expand_includes(
         schema_entries,
         spec_dir=Path(schema_file).parent,
         include_dirs=include_spec_dirs,
         excluded_paths=generator_overrides["exclude_paths"],
-        record_helpers=generator_overrides["record_helpers"],
     )
+    root = _tree_from_expanded_schema(
+        expanded_schema, generator_overrides["exclude_paths"], generator_overrides["record_helpers"],
+    )
+    for pointer in generator_overrides["string_candidate_paths"]:
+        node, _ = root.find_var(pointer_parts(pointer))
+        if node is None or node.type != "string" or not node._optional:
+            raise ValueError(f"Expected a string enum at candidate-list path {pointer!r}")
+        node.allow_string_candidates = True
     generated_class = generated_class_text(root)
+    if generator_overrides["backend_export"] is not None:
+        backend_export_text = _load_local_symbol("backend_export", "backend_export_text")
+        generated_class += backend_export_text(expanded_schema, generator_overrides["backend_export"])
     generated_api = generated_api_text(root, generator_overrides)
     output_file = Path(output_file)
     output_file.parent.mkdir(parents=True, exist_ok=True)

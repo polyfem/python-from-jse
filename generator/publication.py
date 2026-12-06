@@ -40,6 +40,18 @@ def publish(staging, output_file, api_output_file, manifest_dir, builder_manifes
         )),
         (staging / "builder_api_manifest.json", Path(builder_manifest or builder_file)),
     ]
+    for name in ("relationship_store.py", "handle_methods.py"):
+        src = staging / name
+        dst = manifest_dir / name
+        if src.exists() or dst.exists():
+            outputs.append((src if src.exists() else None, dst))
+        # Generated imports resolve beside the API, including with a separate manifest directory.
+        api_sibling = Path(api_output_file).with_name(name)
+        if api_sibling.resolve() != dst.resolve():
+            if src.is_file():
+                outputs.append((src, api_sibling))
+            elif api_sibling.is_file() and dst.is_file() and api_sibling.read_bytes() == dst.read_bytes():
+                outputs.append((None, api_sibling))
     # An explicit manifest destination supersedes a previous default manifest.
     if builder_manifest and Path(builder_manifest).resolve() != builder_file.resolve():
         outputs.append((None, builder_file))

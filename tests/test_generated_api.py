@@ -1,5 +1,6 @@
 import unittest
 
+from generator.relationship_store import RelationshipStore, write_selection_field
 from tests.generator_test_helpers import (
     FIXTURE_SPEC_DIR,
     UNIT_RECORD,
@@ -10,6 +11,176 @@ from tests.generator_test_helpers import (
 
 
 class GeneratedApiTests(unittest.TestCase):
+    def test_list_edits_from_both_sides_share_one_source_until_config(self):
+        generator = import_generator("shared_vectors")
+        tree = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["transform"]},
+            {"pointer": "/transform", "type": "object", "optional": ["offset"]},
+            {"pointer": "/transform/offset", "type": "list"},
+            {"pointer": "/transform/offset/*", "type": "float"},
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(tree))
+        api = module_from_generated_api_text(generator.generated_api_text(tree), classes.Root)
+        source: list[int | str] = [0, 0]
+        transform = api.transform(offset=source)
+        alias = transform.offset
+        old = api.config(transform=transform)
+        source[0] = 2
+        alias[1] = 3
+        self.assertEqual(source, [2, 3])
+        source[0] = 4
+        self.assertIs(alias, source)
+        self.assertEqual(transform.offset, [4, 3])
+        current = api.config(transform=transform)
+        self.assertEqual(current.as_dict()["transform"]["offset"], [4.0, 3.0])
+        self.assertIsInstance(current.as_dict()["transform"]["offset"][0], float)
+        transform.offset_add(5)
+        alias[:1] = [-1, -2]
+        self.assertEqual(source, [-1, -2, 3, 5])
+        self.assertEqual(current.as_dict()["transform"]["offset"], [4, 3])
+        self.assertEqual(old.as_dict()["transform"]["offset"], [0, 0])
+        source[0] = "invalid"
+        with self.assertRaises(TypeError):
+            api.config(transform=transform)
+        alias[0] = 6
+        self.assertEqual(api.config(transform=transform).as_dict()["transform"]["offset"][0], 6)
+        transform.offset = [9]
+        self.assertIsNot(transform.offset, source)
+        self.assertEqual(alias, [6, -2, 3, 5])
+
+    def test_structured_list_edits_keep_typed_items_and_the_original_list(self):
+        generator = import_generator("shared_catalog")
+        tree = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["catalog"]},
+            {"pointer": "/catalog", "type": "list"},
+            {"pointer": "/catalog/*", "type": "object", "type_name": "Book", "required": ["title"]},
+            {"pointer": "/catalog/*/title", "type": "string"},
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(tree))
+        api = module_from_generated_api_text(generator.generated_api_text(tree), classes.Root)
+        first = {"title": "A"}
+        source = [first]
+        catalog = api.catalog(source)
+        view = catalog.items
+        self.assertIsInstance(view, list)
+        book = view[0]
+        old = api.config(catalog=catalog)
+        book.title = "edited"
+        source.insert(0, {"title": "B"})
+        self.assertIs(view[1], book)
+        self.assertEqual(catalog.as_dict()[1], {"title": "edited"})
+        self.assertIs(source[1], first)
+        catalog.items += [api.book(title="C")]
+        view.reverse()
+        view[1:2] = [{"title": "D"}]
+        self.assertEqual(view.pop().title, "B")
+        self.assertEqual(source[1], {"title": "D"})
+        self.assertEqual([item.title for item in view], ["C", "D"])
+        self.assertEqual(old.as_dict(), {"catalog": [{"title": "A"}]})
+        self.assertEqual(api.config(catalog=catalog).as_dict(), {"catalog": [{"title": "C"}, {"title": "D"}]})
+
+    def test_a_field_and_its_type_can_share_a_name_in_any_schema(self):
+        generator = import_generator("field_reference_schema")
+        tree = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["settings"]},
+            {"pointer": "/settings", "type": "object", "optional": ["Limit"]},
+            {"pointer": "/settings/Limit", "type": "object", "optional": ["amount"]},
+            {"pointer": "/settings/Limit/amount", "type": "int"},
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(tree))
+        api = module_from_generated_api_text(generator.generated_api_text(tree), classes.Root)
+        limit_type = api.Root.Settings.Limit
+        fields = {"amount": 1}
+        settings = api.settings(Limit=fields)
+        self.assertIsInstance(settings.Limit, limit_type)
+        before = api.config(settings=settings)
+        fields["amount"] = 2
+        self.assertEqual(settings.Limit.amount, 2)
+        settings.Limit = limit_type(amount=3)
+        fields["amount"] = 4
+        self.assertEqual(settings.Limit.amount, 3)
+        self.assertEqual(before.as_dict(), {"settings": {"Limit": {"amount": 1}}})
+
+    def test_live_binding_uses_the_declared_key_and_keeps_previous_exports(self):
+        store = RelationshipStore({"station": "station"}, [
+            {"namespace": "station", "builder_api": "stop.at", "consumer": "stops[*].key"},
+        ])
+        source = {"cost": 10}
+        for _ in range(2):
+            ref = store._allocate_selection("station")
+            store.bind("stop.at", ref, source)
+        previous = store.merge_section("stops")
+        source["cost"] = 20
+        self.assertEqual(previous, [{"key": 1, "cost": 10}, {"key": 2, "cost": 10}])
+        self.assertEqual(store.merge_section("stops"), [{"key": 1, "cost": 20}, {"key": 2, "cost": 20}])
+        self.assertEqual(source, {"cost": 20})
+
+    def test_referenced_ids_follow_declared_consumer_paths(self):
+        store = RelationshipStore({"station": "station", "line": "line"}, [
+            {"namespace": "station", "builder_api": "stop.at", "consumer": "routes[*].stops[*].station"},
+            {"namespace": "station", "builder_api": "stop.backup", "consumer": "backup.station"},
+            {"namespace": "line", "builder_api": "route.line", "consumer": "routes[*].line"},
+        ])
+        config = {
+            "routes": [
+                {"line": 20, "stops": [{"station": 2}, {"station": [2, 3, True]}]},
+                {"line": 21, "stops": {"station": 4}},
+            ],
+            "backup": {"station": 8},
+            "metadata": {"station": 99},
+        }
+        self.assertEqual(store._referenced_ids(config, namespace="station"), {2, 3, 4, 8})
+        self.assertEqual(store._referenced_ids(config, namespace="station", exclude={"stop.backup"}), {2, 3, 4})
+        self.assertEqual(store._referenced_ids(config, namespace="line"), {20, 21})
+
+    def test_selection_fields_work_on_generated_objects_and_dicts(self):
+        generator = import_generator("station_selections")
+        tree = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["stations", "region"]},
+            {"pointer": "/stations", "type": "list"},
+            {"pointer": "/stations/*", "type": "int"},
+            {"pointer": "/region", "type": "int"},
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(tree))
+        for record in ({}, classes.Root()):
+            for station in (7, 3, 7):
+                write_selection_field(record, "stations", station, append=True)
+            for region in (5, 5):
+                write_selection_field(record, "region", region, append=False)
+            with self.assertRaisesRegex(ValueError, "region already exists"):
+                write_selection_field(record, "region", 8, append=False)
+            with self.assertRaisesRegex(ValueError, "cannot append region"):
+                write_selection_field(record, "region", 8, append=True)
+            fields = record if isinstance(record, dict) else record.as_dict()
+            self.assertEqual(fields, {"stations": [7, 3], "region": 5})
+
+    def test_read_write_list_section_from_spec(self):
+        generator = import_generator("read_write_catalog")
+        root = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["catalog"]},
+            {"pointer": "/catalog", "type": "list"},
+            {"pointer": "/catalog/*", "type": "object", "type_name": "Book", "required": ["title"]},
+            {"pointer": "/catalog/*/title", "type": "string"},
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(root))
+        rules = {"builder": {"read_write_sections": ["catalog"]}}
+        api = module_from_generated_api_text(generator.generated_api_text(root, rules), classes.Root)
+        model = api.model()
+        book = api.book(title="Mechanics")
+        expected = [{"title": "Mechanics"}]
+        for value in (book, [book]):
+            self.assertIs(model.catalog(value), model)
+            self.assertEqual(model.catalog(), expected)
+            self.assertEqual(model.config().as_dict(), {"catalog": expected})
+        self.assertIs(model.catalog(items=[book]), model)
+        with self.assertRaises(TypeError):
+            model.catalog(book, items=[book])
+        with self.assertRaisesRegex(TypeError, "already set on model: catalog"):
+            model.config(catalog=[])
+        self.assertEqual(model.catalog(), expected)
+        model.catalog([])
+        self.assertEqual(model.catalog(), [])
+
     def test_generated_api_factories_match_direct_root_construction(self):
         generator = import_generator("json_to_tree_generated_api")
         root = generator.build_tree([
