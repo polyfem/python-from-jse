@@ -231,56 +231,43 @@ class ClassGenerator(object):
     """
         self._enums.append(result)
 
+    def _list_item_expressions(self, node):
+        allowed = []
+        wrapped = []
+        schemas = []
+        uses_inline_check = False
+        for key, child in node._optional.items():
+            if is_inline_polymorphic(child):
+                uses_inline_check = True
+                inline_types, inline_schemas = self.inline_allowed_components(child)
+                allowed.extend(inline_types)
+                schemas.extend(inline_schemas)
+            elif key in PRIMITIVE_TYPE_EXPRESSIONS:
+                allowed.append(PRIMITIVE_TYPE_EXPRESSIONS[key])
+                if key == "list" and is_structured_list_node(child):
+                    wrapper = "self." + py_class_name(key)
+                    allowed.append(wrapper)
+                    wrapped.append(wrapper)
+            elif child.type in PRIMITIVE_TYPE_EXPRESSIONS:
+                allowed.append(PRIMITIVE_TYPE_EXPRESSIONS[child.type])
+            elif child.type is not None:
+                wrapper = "self." + py_class_name(key)
+                allowed.append(wrapper)
+                wrapped.append(wrapper)
+
+        types = f"[{', '.join(allowed)}]"
+        if uses_inline_check:
+            return "inline_check", f"{types}, [{', '.join(schemas)}]", "inline_as_dict(i)"
+        return "class_check", types, f"i.as_dict() if isinstance(i, tuple([{', '.join(wrapped)}])) else i"
+
     def set_init_list(self, node):
         if not self._init_input:
-            allowed_classes = []
-            dict_condition = []
-            object_schemas = []
-            uses_inline_check = False
-            for k, child in node._optional.items():
-                if is_inline_polymorphic(child):
-                    uses_inline_check = True
-                    inline_allowed, inline_schemas = self.inline_allowed_components(child)
-                    allowed_classes.extend(inline_allowed)
-                    object_schemas.extend(inline_schemas)
-                elif k in PRIMITIVE_TYPE_EXPRESSIONS:
-                    allowed_classes.append(PRIMITIVE_TYPE_EXPRESSIONS[k])
-                    if k == "list" and is_structured_list_node(child):
-                        allowed_classes.append("self." + py_class_name(k))
-                        dict_condition.append("self." + py_class_name(k))
-                elif child.type in PRIMITIVE_TYPE_EXPRESSIONS:
-                    allowed_classes.append(PRIMITIVE_TYPE_EXPRESSIONS[child.type])
-                else:
-                    if child.type is not None:
-                        allowed_classes.append("self." + py_class_name(k))
-                        dict_condition.append("self." + py_class_name(k))
-                    
-
-            allowed_classes = ", ".join(allowed_classes)
-            dict_condition = ", ".join(dict_condition)
-            object_schemas = ", ".join(object_schemas)
-
-            self._init_input.append(
-                'items : list = None'
+            check, arguments, serialized = self._list_item_expressions(node)
+            self._init_input.append('items : list = None')
+            self._init_body.append(
+                f'self._items = [{check}(i, {arguments}) for i in (type_check(items, list) if items else [])]'
             )
-            if uses_inline_check:
-                self._init_body.append(
-                    f'self._items = [inline_check(i, [{allowed_classes}], [{object_schemas}]) for i in (type_check(items, list) if items else [])]'
-                )
-                self._as_dict.append(
-                    '[inline_as_dict(i) for i in self._items]'
-                )
-            else:
-                self._init_body.append(
-                    f'self._items = [class_check(i, [{allowed_classes}]) for i in (type_check(items, list) if items else [])]'
-                )
-                self._as_dict.append(
-                    f'[i.as_dict() if isinstance(i, tuple([{dict_condition}])) else i for i in self._items]'
-                )
-
-        """ def __init__(self, items=None):
-            self._list = list(items) if items else [] """
-        """ [i.as_dict() for i in self._list] """
+            self._as_dict.append(f'[{serialized} for i in self._items]')
 
     def set_init_polymorphic(self, node, path):
         if not self._init_input:
@@ -540,36 +527,9 @@ class ClassGenerator(object):
 
     def set_property_setter_list(self, node):
         if not self._property_setter:
-            allowed_classes = []
-            object_schemas = []
-            uses_inline_check = False
-            for k, child in node._optional.items():
-                if is_inline_polymorphic(child):
-                    uses_inline_check = True
-                    inline_allowed, inline_schemas = self.inline_allowed_components(child)
-                    allowed_classes.extend(inline_allowed)
-                    object_schemas.extend(inline_schemas)
-                elif k in PRIMITIVE_TYPE_EXPRESSIONS:
-                    allowed_classes.append(PRIMITIVE_TYPE_EXPRESSIONS[k])
-                    if k == "list" and is_structured_list_node(child):
-                        allowed_classes.append("self." + py_class_name(k))
-                elif child.type in PRIMITIVE_TYPE_EXPRESSIONS:
-                    allowed_classes.append(PRIMITIVE_TYPE_EXPRESSIONS[child.type])
-                else:
-                    if child.type is not None:
-                        allowed_classes.append("self." + py_class_name(k))
-            allowed_classes = ", ".join(allowed_classes)
-            object_schemas = ", ".join(object_schemas)
-            item_check = (
-                f"inline_check(i, [{allowed_classes}], [{object_schemas}])"
-                if uses_inline_check
-                else f"class_check(i, [{allowed_classes}])"
-            )
-            add_check = (
-                f"inline_check(item, [{allowed_classes}], [{object_schemas}])"
-                if uses_inline_check
-                else f"class_check(item, [{allowed_classes}])"
-            )
+            check, arguments, _ = self._list_item_expressions(node)
+            item_check = f"{check}(i, {arguments})"
+            add_check = f"{check}(item, {arguments})"
 
             self._property_setter.append(
             f""" 
@@ -1592,30 +1552,11 @@ def generated_api_list_direct_primitive_types_text(class_entries):
 
     return "{\n" + "".join(lines) + "}"
 
-def generated_api_list_variants_text(class_entries):
+def generated_api_variants_text(class_entries, node_type):
     lines = []
 
     for path, node in class_entries:
-        if node.type != "list":
-            continue
-
-        variants = []
-        for child in node._optional.values():
-            if not should_generate_class_for_node(child):
-                continue
-            child_path = path + [py_class_name(child.name)]
-            variants.append(f"        {api_variant_tuple(child_path, child)},\n")
-
-        if variants:
-            lines.append(f"    {api_class_expr(path)}: (\n{''.join(variants)}    ),\n")
-
-    return "{\n" + "".join(lines) + "}"
-
-def generated_api_polymorphic_variants_text(class_entries):
-    lines = []
-
-    for path, node in class_entries:
-        if node.type != "polymorphic":
+        if node.type != node_type:
             continue
 
         variants = []
@@ -2397,8 +2338,8 @@ def {api_name}(*args, **kwargs):
     field_wrappers_text = generated_api_field_wrapper_text(class_entries)
     field_aliases_text = generated_api_field_aliases_text(class_entries, overrides["field_alias_suffixes"])
     list_direct_primitive_types_text = generated_api_list_direct_primitive_types_text(class_entries)
-    list_variants_text = generated_api_list_variants_text(class_entries)
-    polymorphic_variants_text = generated_api_polymorphic_variants_text(class_entries)
+    list_variants_text = generated_api_variants_text(class_entries, "list")
+    polymorphic_variants_text = generated_api_variants_text(class_entries, "polymorphic")
     class_type_names_text = generated_api_class_type_names_text(class_entries)
     factories = "".join(factory_lines)
     reserved = set(root.record_helpers) | set(builder.get("helpers", []))
@@ -2669,6 +2610,7 @@ def generate_into(
     manifest_dir=None,
     generator_overrides=None,
     include_spec_dirs=None,
+    id_producers=(),
 ):
     with open(schema_file, encoding="utf-8") as f:
         schema_entries = json.load(f)
@@ -2696,9 +2638,10 @@ def generate_into(
             raise ValueError(f"Expected a string enum at candidate-list path {pointer!r}")
         node.allow_string_candidates = True
     generated_class = generated_class_text(root)
-    if generator_overrides["backend_export"] is not None:
+    export_rules = generator_overrides["backend_export"]
+    if export_rules is not None or id_producers:
         backend_export_text = _load_local_symbol("backend_export", "backend_export_text")
-        generated_class += backend_export_text(expanded_schema, generator_overrides["backend_export"])
+        generated_class += backend_export_text(expanded_schema, {} if export_rules is None else export_rules, id_producers)
     generated_api = generated_api_text(root, generator_overrides)
     output_file = Path(output_file)
     output_file.parent.mkdir(parents=True, exist_ok=True)

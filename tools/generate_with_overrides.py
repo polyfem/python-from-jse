@@ -32,7 +32,7 @@ from validators.api_aliases import (  # noqa: E402
     check_files as check_api_aliases_files,
 )
 from generator.publication import publish  # noqa: E402
-from generator.id_relationships import load_id_relationships  # noqa: E402
+from generator.id_relationships import load_relationship_config  # noqa: E402
 from generator.model_builder import DEFAULT_MODEL_ENTRY, handle_methods_text, write_builder_api_manifest  # noqa: E402
 
 
@@ -166,9 +166,12 @@ def generate_checked(args, *, manifest_reference=None):
     if args.backend_export is not None:
         generator_overrides["backend_export"] = json.loads(args.backend_export.read_text(encoding="utf-8"))
     builder = generator_overrides.get("builder", {})
+    relationships, relationship_rules = load_relationship_config(args.relationships, statuses={"required"}, rules=builder)
+    producers = {r["producer"] for r in relationships}
+    producers.update(group["producer"] for group in relationship_rules.get("id_groups", {}).values() if "producer" in group)
     owners = []
     if args.relationships is not None and not builder.get("base"):
-        for relation in load_id_relationships(args.relationships, statuses={"required"}):
+        for relation in relationships:
             owner = relation["producer"].rpartition(".")[0]
             if owner.endswith("[*]") and "." not in owner:
                 owners.append(owner[:-3])
@@ -181,6 +184,7 @@ def generate_checked(args, *, manifest_reference=None):
         manifest_dir=args.manifest_dir,
         generator_overrides=generator_overrides,
         include_spec_dirs=args.include_spec_dir,
+        id_producers=producers,
     )
     manifest_dir = _manifest_dir(args)
     if args.relationships is not None or builder:

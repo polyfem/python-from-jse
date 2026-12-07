@@ -25,6 +25,69 @@ from tests.generator_test_helpers import (
 
 
 class GeneratorRunnerTests(unittest.TestCase):
+    def test_required_hints_follow_named_variants_in_an_included_spec(self):
+        runner = import_runner("generate_required_hints")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            schema = folder / "spec.json"
+            schema.write_text(json.dumps([
+                {"pointer": "/", "type": "object"},
+                {"pointer": "/sensors", "type": "list"},
+                {"pointer": "/sensors/*", "type": "include", "spec_file": "probe.json"},
+            ]), encoding="utf-8")
+            rules = folder / "export.json"
+            rules.write_text('{"required_field_hints": {"sensors": "kind"}}', encoding="utf-8")
+            output = folder / "generated_class.py"
+            for field in ("reading", "voltage"):
+                (folder / "probe.json").write_text(json.dumps([
+                    {"pointer": "/", "type": "object", "type_name": "Probe", "required": ["kind", field, "unit"]},
+                    {"pointer": "/", "type": "object", "type_name": "Probe", "required": ["kind", "samples"]},
+                    {"pointer": "/kind", "type": "string", "options": ["Probe"]},
+                    {"pointer": f"/{field}", "type": "float"},
+                    {"pointer": "/unit", "type": "string"},
+                    {"pointer": "/samples", "type": "int"},
+                ]), encoding="utf-8")
+                runner.main(["--schema-file", str(schema), "--backend-export", str(rules),
+                             "--output-file", str(output), "--api-output-file", str(folder / "generated_api.py")])
+                hint = module_from_generated_text(output.read_text(encoding="utf-8")).required_fields_hint
+                self.assertEqual(hint({"sensors": [{"kind": "Probe", "samples": 0}, {"kind": "Probe"}]}),
+                                 f"sensors[1] (Probe) requires both {field} and unit, or samples.")
+                self.assertIsNone(hint({"sensors": {"kind": "Probe", field: 0, "unit": "V"}}))
+                self.assertIsNone(hint({"sensors": [None, {"kind": []}, {"kind": "Other"}]}))
+
+    def test_file_paths_follow_typed_fields_of_registered_id_sources(self):
+        runner = import_runner("generate_file_paths")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            schema = folder / "spec.json"
+            schema.write_text(json.dumps([
+                {"pointer": "/", "type": "object", "optional": ["sites", "output"]},
+                {"pointer": "/sites", "type": "list"},
+                {"pointer": "/sites/*", "type": "object", "optional": ["regions"]},
+                {"pointer": "/sites/*/regions", "type": "file"},
+                {"pointer": "/sites/*/regions", "type": "list"},
+                {"pointer": "/sites/*/regions/*", "type": "object", "required": ["source"]},
+                {"pointer": "/sites/*/regions/*/source", "type": "file"},
+                {"pointer": "/output", "type": "file"},
+            ]), encoding="utf-8")
+            relationships = folder / "relationships.json"
+            relationships.write_text(json.dumps({
+                "id_groups": {"region": {"producer": "sites[*].regions"}}, "relationships": [],
+            }), encoding="utf-8")
+            output = folder / "generated_class.py"
+            runner.main(["--schema-file", str(schema), "--relationships", str(relationships),
+                         "--output-file", str(output), "--api-output-file", str(folder / "generated_api.py")])
+            resolve = module_from_generated_text(output.read_text(encoding="utf-8")).resolve_backend_files
+            file = folder / "labels.txt"
+            file.touch()
+            for value, expected in [
+                (file.name, str(file)), ({"source": file.name}, {"source": str(file)}),
+                ([{"source": file.name}], [{"source": str(file)}]), (7, 7), ("missing.txt", "missing.txt"),
+            ]:
+                payload = {"sites": [{"regions": value}], "output": file.name}
+                resolve(payload, schema)
+                self.assertEqual(payload, {"sites": [{"regions": expected}], "output": file.name})
+
     def test_backend_export_uses_project_paths_and_included_schema_defaults(self):
         runner = import_runner("generate_backend_export")
         with tempfile.TemporaryDirectory() as tmp:
@@ -37,14 +100,21 @@ class GeneratorRunnerTests(unittest.TestCase):
                 {"pointer": "/groups/*/key", "type": "int"},
                 {"pointer": "/groups/*/scores", "type": "list"},
                 {"pointer": "/groups/*/scores/*", "type": "int"},
+                {"pointer": "/inherits", "type": "string"},
                 {"pointer": "/opts", "type": "include", "spec_file": "opts.json"},
             ]), encoding="utf-8")
             options = folder / "opts.json"
             rules = folder / "export.json"
             rules.write_text(json.dumps({
+                "rename_fields": {"/opts/rank": "level", "/groups/*/label": "key"},
                 "unwrap_singletons": ["/groups/*/scores"],
                 "unwrap_singletons_without": {"/groups": "key"},
                 "omit_defaults": {"/opts": ["level"]},
+                "runtime_defaults": ["/opts/level"],
+                "settings_profiles": {
+                    "generated": {"apply_export_rules": True, "omit_nulls": True},
+                    "patch": {"omit_fields": ["scratch"], "omit_nulls": True, "keep_nulls_when": "inherits"},
+                },
                 "omit_empty_objects": ["/opts"],
             }), encoding="utf-8")
             output = folder / "generated_class.py"
@@ -56,13 +126,23 @@ class GeneratorRunnerTests(unittest.TestCase):
                     {"pointer": "/level", "type": "int", "default": default},
                 ]), encoding="utf-8")
                 self.assertEqual(0, runner.main(args))
-                export = module_from_generated_text(output.read_text(encoding="utf-8")).apply_backend_export
-                untagged = {"groups": [{"scores": [8]}], "opts": {"level": default}}
+                generated = module_from_generated_text(output.read_text(encoding="utf-8"))
+                self.assertEqual({"/opts/level": default}, generated.RUNTIME_DEFAULTS)
+                export = generated.apply_backend_export
+                untagged = {"groups": [{"scores": [8]}], "opts": {"rank": default}}
                 export(untagged)
                 self.assertEqual({"groups": {"scores": 8}}, untagged)
-                tagged = {"groups": [{"key": 7}], "opts": {"level": -1}}
+                tagged = {"groups": [{"label": 7}], "opts": {"rank": default, "level": -1}}
                 export(tagged)
                 self.assertEqual({"groups": [{"key": 7}], "opts": {"level": -1}}, tagged)
+
+                payload = {"opts": {"rank": default}, "inherits": "base.json", "scratch": 2, "data": [None]}
+                self.assertEqual(generated.export_backend_settings(payload, profile="patch"),
+                                 {"opts": {"level": default}, "inherits": "base.json", "data": [None]})
+                self.assertEqual(generated.export_backend_settings(payload),
+                                 {"inherits": "base.json", "scratch": 2, "data": []})
+                self.assertEqual(payload["opts"], {"rank": default})
+                self.assertEqual(payload["data"], [None])
 
             previous = output.read_bytes()
             rules.write_text('{"omit_defaults": {"/opts": ["removed"]}}', encoding="utf-8")

@@ -188,10 +188,14 @@ def _sorted_values(mapping):
 
 def handle_methods_text(manifest, *, item_returns=None):
     """Emit ordinary handle methods. Projects supply the two operation handlers."""
-    lines = ['"""Handle methods generated from builder rules."""', ""]
+    lines = ['"""Handle methods generated from builder rules."""', "",
+             "if __package__:", "    from .relationship_store import SelectionHandle",
+             "else:", "    from relationship_store import SelectionHandle", ""]
     groups = {}
     scopes = manifest.get("methods_by_scope", {})
     selection_rules = manifest.get("selection_rules", {})
+    selection_types = {rule["namespace"]: "_Selection_" + rule["namespace"]
+                       for rule in selection_rules.values() if rule["namespace"] in scopes}
     whole = {name: rule for name, rule in selection_rules.items() if rule.get("whole")}
     entries = [(None, sorted(selection_rules))]
     entries.extend(sorted(scopes.items()))
@@ -203,23 +207,27 @@ def handle_methods_text(manifest, *, item_returns=None):
         for name in names:
             if not name.isidentifier() or name.startswith("_") or keyword.iskeyword(name):
                 raise ValueError(f"Invalid handle method name: {name!r}")
-            if scope is None and name in whole:
+            if scope is not None:
+                api = f"{scope}.{name}"
+                lines.extend([f"    def {name}(self, *args, **kwargs):",
+                              f"        return self._apply_binding({api!r}, args, kwargs)", ""])
+                continue
+            result = selection_types.get(selection_rules[name]["namespace"], "SelectionHandle")
+            if name in whole:
                 rule = whole[name]
                 params = [rule["id_field"]]
                 if rule["namespace"] in manifest.get("shareable_namespaces", ()):
                     params.append("same_as")
                 signature = ", ".join(f"{param}=None" for param in params)
                 fields = ", ".join(f"{param!r}: {param}" for param in params)
-                lines.extend([f"    def {name}(self, *, {signature}):",
+                lines.extend([f"    def {name}(self, *, {signature}) -> '{result}':",
                               f"        return self._select({name!r}, {{{fields}}}, append=False)", ""])
-            elif scope is None:
-                lines.extend([f"    def {name}(self, *, append=True, **fields):",
-                              f"        return self._select({name!r}, fields, append=append)", ""])
             else:
-                api = f"{scope}.{name}"
-                lines.extend([f"    def {name}(self, *args, **kwargs):",
-                              f"        return self._apply_binding({api!r}, args, kwargs)", ""])
+                lines.extend([f"    def {name}(self, *, append=True, **fields) -> '{result}':",
+                              f"        return self._select({name!r}, fields, append=append)", ""])
         groups[scope] = cls
+    for scope, name in sorted(selection_types.items()):
+        lines.extend(["", f"class {name}(SelectionHandle, {groups[scope]}):", "    pass", ""])
     handle_scopes = manifest.get("handle_scopes", {})
     for handle, layout in handle_scopes.items():
         if not handle.isidentifier() or keyword.iskeyword(handle):
@@ -228,6 +236,9 @@ def handle_methods_text(manifest, *, item_returns=None):
         lines.extend(["", f"class {handle}Methods({bases}):", "    pass", ""])
     lines.extend(["", "METHOD_GROUPS = {"])
     lines.extend(f"    {scope!r}: {cls}," for scope, cls in groups.items())
+    lines.extend(["}", ""])
+    lines.append("SELECTION_TYPES = {")
+    lines.extend(f"    {groups[scope]}: {name}," for scope, name in sorted(selection_types.items()))
     lines.extend(["}", ""])
     lines.append(f"HANDLE_SCOPES = {handle_scopes!r}")
     lines.append(f"WHOLE_SELECTION_RULES = {whole!r}")

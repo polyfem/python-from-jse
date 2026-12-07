@@ -5,7 +5,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+from generator.relationship_store import RelationshipBuilder
 from tests.generator_test_helpers import RUNNER_PATH
 
 
@@ -77,6 +79,51 @@ class ModelBuilderTests(unittest.TestCase):
         )
         expected = {"humidity": {"percent": 12}}
         self.assertEqual([expected, expected], result)
+
+    def test_external_tags_bind_using_the_declared_consumer_key(self):
+        methods = SimpleNamespace(METHOD_GROUPS={}, WHOLE_SELECTION_RULES={}, SHAREABLE_NAMESPACES=())
+        store = RelationshipBuilder(
+            SimpleNamespace(config=dict), methods=methods, namespaces={"region": "region"},
+            relationships=[{"namespace": "region", "builder_api": "region.save",
+                            "producer": "sites[*].zones", "consumer": "saved[*].key"}],
+        )
+        owner = store._register_record("sites[*]", {})
+        handle = store._select_existing_tag(
+            owner, "region", "zones", [4, 11], tag=4, factory=dict, fields={"source": "survey"},
+        )
+        store.bind("region.save", handle.selection_ref, {"note": "west"})
+        self.assertEqual(store.config()["saved"], [{"note": "west", "key": 4}])
+        self.assertEqual(store._allocate_selection("region").backend_id, 12)
+
+    def test_config_assembly_merges_bound_objects_before_finalizing(self):
+        methods = SimpleNamespace(METHOD_GROUPS={}, WHOLE_SELECTION_RULES={}, SHAREABLE_NAMESPACES=())
+        store = RelationshipBuilder(
+            SimpleNamespace(config=dict), methods=methods, namespaces={"tag": "tag"},
+            relationships=[{
+                "namespace": "tag", "builder_api": "tag.save",
+                "producer": "sites[*].region", "consumer": "report.entries[*].key",
+            }],
+        )
+        store.bind("tag.save", store._allocate_selection("tag"), {"note": "west"})
+
+        def add_title(values, report):
+            report["title"] = values.pop("title")
+
+        def finish(values, defaulted):
+            self.assertEqual(values["report"]["entries"], [{"note": "west", "key": 1}])
+            values["used_defaults"] = sorted(defaulted)
+
+        report = {"unit": "m"}
+        for overrides, expected_defaults in [({}, ["sites"]), ({"sites": []}, [])]:
+            cfg = store._assemble_config(
+                {**overrides, "report": report, "title": "survey"},
+                defaults={"sites": lambda: ["station"]}, object_sections={"report": add_title}, finalize=finish,
+            )
+            self.assertEqual(cfg, {
+                "sites": overrides.get("sites", ["station"]), "used_defaults": expected_defaults,
+                "report": {"unit": "m", "title": "survey", "entries": [{"note": "west", "key": 1}]},
+            })
+        self.assertEqual(report, {"unit": "m"})
 
     def test_selection_helpers_follow_named_variants_in_relationship_producer(self):
         rels = self.root / "relationships.json"
@@ -162,14 +209,20 @@ class ModelBuilderTests(unittest.TestCase):
         self.generate("--relationships", relationships)
         result = self.probe(
             "import inspect, json, generated_api as api\n"
+            "from handle_methods import METHOD_GROUPS\n"
+            "from relationship_store import WholeSelectionOwner\n"
+            "class DirectStation(WholeSelectionOwner, METHOD_GROUPS['tag']): pass\n"
             "model = api.model()\n"
             "station = model.station()\n"
             "assert tuple(inspect.signature(station.tag_all).parameters) == ('key',)\n"
             "station.tag_all(key=7).save({})\n"
             "assert station.tag_all().selection_ref.backend_id == 7\n"
+            "assert DirectStation(model, station.owner_id).save({}).selection_ref.backend_id == 7\n"
+            "other = model.station()\n"
+            "assert DirectStation(model, other.owner_id).save({}).selection_ref.backend_id == 8\n"
             "print(json.dumps(model.config().as_dict()))"
         )
-        self.assertEqual({"sites": [{"zone": 7}], "notes": [{"key": 7}]}, result)
+        self.assertEqual({"sites": [{"zone": 7}, {"zone": 8}], "notes": [{"key": 7}, {"key": 8}]}, result)
         del config["whole_selections"]
         relationships.write_text(json.dumps(config), encoding="utf-8")
         self.generate("--relationships", relationships)
@@ -238,18 +291,21 @@ class ModelBuilderTests(unittest.TestCase):
         ]))
         self.out.mkdir()
         (self.out / "adapter.py").write_text(
-            "class Sensor: pass\nclass Group: pass\n"
+            "class Sensor:\n    def __init__(self, owner, fields): self.data = [owner, fields]\n"
+            "class Group:\n    def __init__(self, record): self.record = record\n"
             "class Builder:\n"
+            "    sensor = Sensor\n    group = Group\n"
             "    def __init__(self, api): pass\n"
             "    def _item_sensors(self, name, **fields):\n"
-            "        from handle_methods import sensors_return_kind\n"
-            "        kind = sensors_return_kind(name, fields)\n"
-            "        return None if kind is None else globals()[kind]()\n"
+            "        from handle_methods import make_sensors_handle\n"
+            "        return make_sensors_handle(self, name, fields, 'device-1', name)\n"
         )
         rule = {"flag": "remote",
                 "false": {"field": "key", "missing": "Sensor", "positive_int": "Sensor", "other": "Group"},
                 "true": {"field": "channel", "missing": {"default": "Group", "outdoor": None},
-                         "positive_int": "Sensor", "other": None}}
+                         "positive_int": "Sensor", "other": None},
+                "constructors": {"Sensor": {"factory": "sensor", "args": ["owner_id", "fields"]},
+                                 "Group": {"factory": "group", "args": ["record"]}}}
         config = self.root / "builder.json"
         for outdoor in (None, "Sensor"):
             rule["true"]["missing"]["outdoor"] = outdoor
@@ -264,6 +320,8 @@ class ModelBuilderTests(unittest.TestCase):
                 "import json, generated_api as api\nm = api.model()\n"
                 "items = [m.indoor(), m.indoor(key=-5), m.indoor(remote=True), m.outdoor(remote=True), "
                 "m.outdoor(remote=True, channel=8), m.outdoor(remote=True, channel=-5)]\n"
+                "assert items[4].data == ['device-1', {'remote': True, 'channel': 8}]\n"
+                "assert items[1].record == 'indoor'\n"
                 "print(json.dumps([type(item).__name__ for item in items]))"
             ))
 

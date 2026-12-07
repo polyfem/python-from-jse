@@ -121,6 +121,24 @@ class SelectionOwner(BindingHandle):
         return self._model.add_selection_with_helper(self._selection_owner(), method, fields, append=append)
 
 
+class WholeSelectionOwner(SelectionOwner):
+    """Bind directly to a record's whole selection in namespaces that declare one."""
+
+    def _binding_target(self, api):
+        model = self._model
+        namespace = model._relationship_for(api)["namespace"]
+        field = model._whole_selection_field(namespace)
+        if field is None:
+            return self
+        owner_id = self._selection_owner()
+        record = model._records[owner_id]
+        current = _payload_dict(record).get(field)
+        if current is not None and not isinstance(current, int):
+            raise ValueError(f"{field} already has a partial or file-based selection. Bind to that selection directly.")
+        label = current if current is not None and current > 0 else None
+        return model._label_record(record, field, namespace, label=label, owner_id=owner_id)
+
+
 def _bind_payload_from_call(builder_api, args, kwargs):
     if len(args) > 1:
         raise TypeError("%s accepts at most one payload object" % builder_api)
@@ -326,10 +344,13 @@ class RelationshipBuilder(RelationshipStore):
         self._shareable_namespaces = methods.SHAREABLE_NAMESPACES
         layout = tuple((base, tuple(methods.HANDLE_SCOPES[base.__name__])) for base in handle_bases)
         self._handle_types, self._selection_types = assemble_handles(
-            methods.METHOD_GROUPS, self._relationships_by_api, self._selection_helper_rules,
-            layout=layout, selection_base=SelectionHandle,
+            methods, self._relationships_by_api, self._selection_helper_rules, layout=layout,
         )
         sources = [*manifest.get("id_sources", ()), *self._relationships_by_api.values()]
+        # Partial APIs can omit bindings and rely on the generated package's ID sources.
+        self._id_sources = manifest.get("id_sources")
+        if self._id_sources is None:
+            self._id_sources = read_builder_manifest(methods).get("id_sources", ())
         self._record_fields = {}
         self._owner_types = {}
         for owner in {source["producer"].rpartition(".")[0] for source in sources}:
@@ -339,12 +360,23 @@ class RelationshipBuilder(RelationshipStore):
                 producer_names = {(ns, field) for ns, field, _ in fields}
                 helpers = {name: rule for name, rule in self._selection_helper_rules.items()
                            if (rule["namespace"], rule["field"]) in producer_names}
-                handles, _ = assemble_handles(methods.METHOD_GROUPS, self._relationships_by_api, helpers,
-                                              layout=((SelectionOwner, (None,)),), selection_base=SelectionHandle)
+                handles, _ = assemble_handles(methods, self._relationships_by_api, helpers,
+                                              layout=((SelectionOwner, (None,)),))
                 self._owner_types[owner] = handles[0]
         self._records = {}
         self._config_sections = {}
         self._owner_sections = {}
+
+    def _producer_field(self, owner, namespace) -> str:
+        """Find the producer used by active bindings, or its declared source if unbound."""
+        fields = []
+        for sources in (self._relationships_by_api.values(), self._id_sources):
+            fields = [field for ns, field, _ in producer_fields(sources, owner) if ns == namespace]
+            if fields:
+                break
+        if len(fields) != 1:
+            raise ValueError(f"Expected one producer field for {owner} in namespace {namespace!r}, got {fields}")
+        return fields[0]
 
     def _reserve_record_ids(self, owner, record, validate_id=None):
         ids = list(existing_ids(_payload_dict(record), self._record_fields.get(owner, ())))
@@ -372,6 +404,31 @@ class RelationshipBuilder(RelationshipStore):
 
     def _selection_handle(self, ref):
         return self._selection_types.get(ref.namespace, SelectionHandle)(self, ref)
+
+    def _whole_selection_field(self, namespace):
+        rule = self._selection_helper_rules.get(f"{namespace}_all")
+        return rule["field"] if rule and rule.get("whole") else None
+
+    def _select_existing_tag(self, owner_id, namespace, field, tags, *, tag, factory, fields):
+        """Reference a tag supplied by an external selection and reserve its other tags."""
+        tags = set(tags)
+        if any(not isinstance(label, int) for label in tags):
+            raise TypeError("Selection tags must be integers")
+        if tag is None:
+            if len(tags) != 1:
+                raise ValueError("Specify a tag when the selection does not contain exactly one tag")
+            tag = next(iter(tags))
+        if tag not in tags or tag <= 0:
+            raise ValueError("Expected a positive tag from the selection")
+
+        with self._selection_pool._assign(namespace, backend_id=tag, mesh_uuid=owner_id) as ref:
+            if _payload_dict(self._records[owner_id]).get(field) != fields:
+                self._write_selection_field(owner_id, field, factory(**fields), append=False)
+            for label in tags:
+                if label > 0 and label != tag:
+                    self._selection_pool.reserve(namespace, label)
+        self._selection_refs[ref.uuid] = ref
+        return self._selection_handle(ref)
 
     def _label_record(self, record, field, namespace, *, label=None, owner_id=None):
         ref = self._allocate_selection(namespace, backend_id=label, mesh_uuid=owner_id)
@@ -456,8 +513,30 @@ class RelationshipBuilder(RelationshipStore):
         saved.update((name, self._stored_section(name)) for name in self._owner_sections)
         return _collect_config_sections(saved, overrides, merge_bound_sections=self.merge_bound_sections, skip=skip)
 
+    def _assemble_config(self, overrides, *, defaults=None, object_sections=None, finalize=None):
+        """Fill missing sections, merge object fields and bindings, then construct the config."""
+        defaults = defaults or {}
+        object_sections = object_sections or {}
+        values = self._config_values(overrides, skip=object_sections)
+        defaulted = defaults.keys() - values.keys()
+        for name, make_default in defaults.items():
+            if name in defaulted:
+                values[name] = make_default()
+
+        for name, prepare_fields in object_sections.items():
+            explicit = values.pop(name, MISSING)
+            fields = {} if explicit is MISSING or explicit is None else _payload_dict(explicit)
+            prepare_fields(values, fields)
+            merged = self._model_section(name, fields)
+            if merged or explicit is not MISSING:
+                values[name] = merged
+
+        if finalize is not None:
+            finalize(values, defaulted)
+        return self._api.config(**values)
+
     def config(self, **kwargs):
-        return self._api.config(**self._config_values(kwargs))
+        return self._assemble_config(kwargs)
 
 
 def _parse_list_item_consumer(consumer):
@@ -533,6 +612,8 @@ def write_selection_field(record, field, payload, *, append):
         if current is None:
             current = []
         if not isinstance(current, list):
+            if isinstance(current, int):
+                raise ValueError(f"cannot append {field}: a whole selection already uses ID {current}")
             raise ValueError(f"cannot append {field} to existing non-list value")
         if isinstance(record, _Record):
             record.appended.setdefault(field, []).append(payload)
@@ -571,21 +652,22 @@ def method_group(generated, scope, names):
             methods[name] = partialmethod(bind, f"{scope}.{name}")
     return type("ConfiguredMethods", (), methods)
 
-def assemble_handles(generated, relationships, helpers, *, layout, selection_base):
+def assemble_handles(methods, relationships, helpers, *, layout):
     """Combine project handle bases with the method groups named in their layout."""
-    return _handle_types(tuple(generated.items()), tuple(sorted(relationships)),
-                         tuple(sorted(helpers)), layout, selection_base)
+    return _handle_types(tuple(methods.METHOD_GROUPS.items()), tuple(sorted(relationships)),
+                         tuple(sorted(helpers)), layout, tuple(getattr(methods, "SELECTION_TYPES", {}).items()))
 
 
 @lru_cache(maxsize=128)
-def _handle_types(generated_items, relationships, helpers, layout, selection_base):
+def _handle_types(generated_items, relationships, helpers, layout, selection_types):
     generated = dict(generated_items)
     scopes = {}
     for api in relationships:
         scope, method = api.split(".", 1)
         scopes.setdefault(scope, []).append(method)
     groups = {scope: method_group(generated, scope, names) for scope, names in scopes.items()}
-    selections = {scope: type(selection_base.__name__, (selection_base, group), {})
+    declared_types = dict(selection_types)
+    selections = {scope: declared_types.get(group) or type("SelectionHandle", (SelectionHandle, group), {})
                   for scope, group in groups.items()}
     groups[None] = method_group(generated, None, helpers)
     handles = tuple(type(base.__name__, (base, *(groups[s] for s in scopes if s in groups)), {})

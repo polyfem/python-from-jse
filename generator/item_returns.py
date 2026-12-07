@@ -17,6 +17,25 @@ def _union(types):
     return " | ".join(dict.fromkeys(types))
 
 
+def _handle_constructor(section, constructors, kinds):
+    if not isinstance(constructors, dict) or set(constructors) != kinds:
+        raise ValueError(f"{section}.constructors must define exactly {sorted(kinds)}")
+    lines = [
+        f"def make_{section}_handle(model, factory_name, fields, owner_id, record):",
+        f"    kind = {section}_return_kind(factory_name, fields)",
+        "    if kind is None:",
+        "        return None",
+    ]
+    for kind, constructor in constructors.items():
+        method = _identifier(constructor["factory"])
+        args = constructor["args"]
+        if not isinstance(args, list) or any(arg not in ("model", "fields", "owner_id", "record") for arg in args):
+            raise ValueError(f"Invalid constructor arguments for {section}.{kind}: {args!r}")
+        lines.extend([f"    if kind == {kind!r}:", f"        return model.{method}({', '.join(args)})"])
+    lines.append(f'    raise ValueError(f"Unsupported {section} handle: {{kind}}")')
+    return lines
+
+
 def compile_item_returns(section, rule):
     """Return protocol source, per-factory cast types and runtime selector source."""
     section = _identifier(section)
@@ -26,6 +45,7 @@ def compile_item_returns(section, rule):
     declarations = []
     overloads = []
     outcomes = []
+    kinds = set()
     selector = [f"def {section}_return_kind(factory_name, fields):"]
 
     for key, enabled in (("false", False), ("true", True)):
@@ -48,6 +68,8 @@ def compile_item_returns(section, rule):
         positive, other = branch["positive_int"], branch["other"]
         positive_type, other_type = _handle_type(positive), _handle_type(other)
         outcomes.extend((missing_type, positive_type, other_type))
+        kinds.update(missing.values() if isinstance(missing, dict) else (missing,))
+        kinds.update((positive, other))
 
         selector.extend([
             f"    if not fields.get({flag!r}):" if not enabled else "    else:",
@@ -80,4 +102,6 @@ def compile_item_returns(section, rule):
     for factory in [None, *sorted(factories)]:
         args = [_handle_type(choices.get(factory, choices["default"])) for choices in parameters.values()]
         signatures[factory] = f"{protocol}[{', '.join(args)}]" if args else protocol
+    if "constructors" in rule:
+        selector.extend(["", "", *_handle_constructor(section, rule["constructors"], kinds - {None})])
     return "\n".join(declarations), signatures, "\n".join(selector)
