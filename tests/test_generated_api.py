@@ -11,6 +11,66 @@ from tests.generator_test_helpers import (
 
 
 class GeneratedApiTests(unittest.TestCase):
+    def test_json_fields_round_trip_through_python_parameters(self):
+        generator = import_generator("escaped_fields")
+        tree = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["settings"]},
+            {"pointer": "/settings", "type": "object", "optional": ["class", "A::B", "A-B"]},
+            {"pointer": "/settings/class", "type": "string"},
+            {"pointer": "/settings/A::B", "type": "int"},
+            {"pointer": "/settings/A-B", "type": "object", "optional": ["from"]},
+            {"pointer": "/settings/A-B/from", "type": "int"},
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(tree))
+        api = module_from_generated_api_text(generator.generated_api_text(tree), classes.Root)
+
+        data = {"class": "x", "A::B": 2, "A-B": {"from": 3}}
+        expected = {"settings": data}
+        self.assertEqual(api.config(**expected).as_dict(), expected)
+        start = {"from": 3}
+        settings = api.settings(class_="x", A_B=2, A_B_2=start)
+        snapshot = api.config(settings=settings)
+        self.assertEqual(snapshot.as_dict(), expected)
+        start["from"] = 4
+        self.assertEqual(settings.A_B_2.from_, 4)
+        self.assertEqual(settings.as_dict()["A-B"], {"from": 4})
+        self.assertEqual(snapshot.as_dict(), expected)
+        with self.assertRaisesRegex(TypeError, "class.*class_"):
+            api.settings(class_="x", **{"class": "y"})
+        with self.assertRaises(TypeError):
+            api.settings(**{"not-a-field": 3})
+
+    def test_escaped_parameters_do_not_shadow_real_json_keys(self):
+        generator = import_generator("field_name_collisions")
+        data = {"class": 1, "class_": 2, "A:B": 3, "A-B": 4, "A_B_2": 5}
+        tree = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": list(data)},
+            *({"pointer": "/" + name, "type": "int"} for name in data),
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(tree))
+        api = module_from_generated_api_text(generator.generated_api_text(tree), classes.Root)
+        self.assertEqual(api.config(**data).as_dict(), data)
+        cfg = api.config(class__2=1, class_=2, A_B=3, A_B_3=4, A_B_2=5)
+        self.assertEqual(cfg.as_dict(), data)
+
+    def test_variant_choice_accepts_json_and_python_field_names(self):
+        generator = import_generator("escaped_variants")
+        tree = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["steps"]},
+            {"pointer": "/steps", "type": "list"},
+            {"pointer": "/steps/*", "type": "object", "type_name": "Start", "required": ["from"]},
+            {"pointer": "/steps/*", "type": "object", "type_name": "Stop", "required": ["to"]},
+            {"pointer": "/steps/*/from", "type": "int"},
+            {"pointer": "/steps/*/to", "type": "int"},
+        ])
+        classes = module_from_generated_text(generator.generated_class_text(tree))
+        api = module_from_generated_api_text(generator.generated_api_text(tree), classes.Root)
+        steps = [{"from_": 1}, {"to": 2}]
+        cfg = api.config(steps=steps)
+        self.assertEqual(cfg.as_dict(), {"steps": [{"from": 1}, {"to": 2}]})
+        self.assertEqual(api.config(**cfg.as_dict()).as_dict(), cfg.as_dict())
+        self.assertEqual(steps[0], {"from_": 1})
+
     def test_list_edits_from_both_sides_share_one_source_until_config(self):
         generator = import_generator("shared_vectors")
         tree = generator.build_tree([

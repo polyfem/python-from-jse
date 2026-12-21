@@ -32,6 +32,20 @@ def py_identifier(value):
         name = f"{name}_"
     return name
 
+def python_field_names(fields):
+    """Reserve JSON keys so an escaped parameter cannot shadow another field."""
+    names = {}
+    used = set(fields)
+    for field in fields:
+        name = base = py_identifier(field)
+        index = 2
+        while name != field and name in used:
+            name = f"{base}_{index}"
+            index += 1
+        names[field] = name
+        used.add(name)
+    return names
+
 def py_class_name(value):
     parts = re.split(r"\W+", str(value))
     name = "".join(part[:1].upper() + part[1:] for part in parts if part)
@@ -129,8 +143,7 @@ class ClassGenerator(object):
         self._check_required = []
         self._enums = []
         self._typed_fields = []
-        self._field_names = {}
-        self._field_name_counts = {}
+        self._field_names = python_field_names([*required, *optional])
 
     def default_literal(self, node, type_name):
         if type_name == "float" and node.default is not None:
@@ -138,16 +151,7 @@ class ClassGenerator(object):
         return repr(node.default)
 
     def field_name(self, node):
-        key = id(node)
-        if key in self._field_names:
-            return self._field_names[key]
-
-        base = py_identifier(node.name)
-        count = self._field_name_counts.get(base, 0)
-        name = base if count == 0 else f"{base}_{count + 1}"
-        self._field_name_counts[base] = count + 1
-        self._field_names[key] = name
-        return name
+        return self._field_names[node.name]
 
     def doc_text(self, value):
         return str(value).replace("\\", "\\\\")
@@ -511,7 +515,7 @@ class ClassGenerator(object):
         conditions = []
         descriptions = []
         for required_fields in required_field_sets:
-            fields = [py_identifier(field) for field in required_fields]
+            fields = [self._field_names[field] for field in required_fields]
             conditions.append(
                 "(" + " and ".join(f"self._{field} is not None" for field in fields) + ")"
             )
@@ -1519,6 +1523,17 @@ def api_list_direct_primitive_types(node):
 
     return primitive_types
 
+def generated_api_field_names_text(class_entries):
+    lines = []
+    for path, node in class_entries:
+        if node.type != "object":
+            continue
+        names = python_field_names(api_all_fields(node))
+        changed = {key: name for key, name in names.items() if key != name}
+        if changed:
+            lines.append(f"    {api_class_expr(path)}: {changed!r},\n")
+    return "{\n" + "".join(lines) + "}"
+
 def generated_api_field_wrapper_text(class_entries):
     lines = []
 
@@ -2335,6 +2350,7 @@ def {api_name}(*args, **kwargs):
                 raise ValueError(f"Unknown shortcut field: {alias} -> {section}.{target}")
         wrapper_names[section] = section_classes[section].split(".")[-1]
 
+    field_names_text = generated_api_field_names_text(class_entries)
     field_wrappers_text = generated_api_field_wrapper_text(class_entries)
     field_aliases_text = generated_api_field_aliases_text(class_entries, overrides["field_alias_suffixes"])
     list_direct_primitive_types_text = generated_api_list_direct_primitive_types_text(class_entries)
@@ -2404,6 +2420,7 @@ class _GeneratedApiProxy:
             raise AttributeError(name) from exc
 
 
+_FIELD_NAMES = {field_names_text}
 _FIELD_WRAPPERS = {field_wrappers_text}
 _FIELD_ALIASES = {field_aliases_text}
 _LIST_DIRECT_PRIMITIVE_TYPES = {list_direct_primitive_types_text}
@@ -2424,28 +2441,32 @@ def _construct(cls, *args, **kwargs):
         if type_name is not None and "type" not in kwargs:
             kwargs = dict(kwargs)
             kwargs["type"] = type_name
-        original = kwargs
-        kwargs = _wrap_kwargs(cls, kwargs)
-        node = cls(*args, **kwargs)
-        aliases = _FIELD_ALIASES.get(cls, {{}})
-        node._watch_inputs({{aliases.get(key, key): value for key, value in original.items()}}, _construct)
+        inputs = _constructor_inputs(cls, kwargs)
+        node = cls(*args, **_wrap_kwargs(cls, inputs))
+        node._watch_inputs(inputs, _construct)
         return node
     return cls(*args)
 
 
+def _constructor_inputs(cls, values):
+    """Resolve project aliases to JSON keys, then JSON keys to Python parameters."""
+    for mapping in (_FIELD_ALIASES, _FIELD_NAMES):
+        for source, target in mapping.get(cls, {{}}).items():
+            if source in values:
+                if target in values:
+                    raise TypeError(f"Use either {{source!r}} or {{target!r}}, not both")
+                values[target] = values.pop(source)
+    return values
+
+
 def _wrap_kwargs(cls, kwargs):
     values = dict(kwargs)
-
-    for alias, target in _FIELD_ALIASES.get(cls, {{}}).items():
-        if alias in values:
-            if target in values:
-                raise TypeError(f"Use either {{alias!r}} or {{target!r}}, not both")
-            values[target] = values.pop(alias)
-
     if "items" in values and cls in _LIST_VARIANTS and isinstance(values["items"], builtins.list):
         values["items"] = [_wrap_list_item(cls, item) for item in values["items"]]
 
+    names = _FIELD_NAMES.get(cls, {{}})
     for key, (kind, wrapper) in _FIELD_WRAPPERS.get(cls, {{}}).items():
+        key = names.get(key, key)
         if key in values:
             values[key] = _wrap_value(values[key], kind, wrapper)
 
@@ -2506,10 +2527,14 @@ def _select_variant(data, variants):
     best_cls = None
     best_score = (-1, -1)
     for cls, _type_name, required, fields in variants:
+        # Variant metadata uses JSON keys even for calls made with Python keywords.
+        present = keys
+        if cls in _FIELD_NAMES:
+            present = keys.union(key for key, name in _FIELD_NAMES[cls].items() if name in keys)
         required = set(required)
-        if not required.issubset(keys):
+        if not required.issubset(present):
             continue
-        score = (len(required), len(keys.intersection(fields)))
+        score = (len(required), len(present.intersection(fields)))
         if score > best_score:
             best_cls = cls
             best_score = score
