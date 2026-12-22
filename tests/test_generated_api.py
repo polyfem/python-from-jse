@@ -11,6 +11,26 @@ from tests.generator_test_helpers import (
 
 
 class GeneratedApiTests(unittest.TestCase):
+    def test_exports_follow_schema_helpers_and_shortcuts(self):
+        generator = import_generator("api_exports")
+        root = generator.build_tree([
+            {"pointer": "/", "type": "object", "optional": ["output"]},
+            {"pointer": "/output", "type": "object", "optional": ["report"]},
+            {"pointer": "/output/report", "type": "object", "optional": ["value"]},
+            {"pointer": "/output/report/value", "type": "int"},
+        ])
+        overrides = {
+            "builder": {"helpers": ["body"]},
+            "factory_names": {"prefix_sections": ["Output"]},
+        }
+        classes = module_from_generated_text(generator.generated_class_text(root))
+        api = module_from_generated_api_text(generator.generated_api_text(root, overrides), classes.Root)
+
+        self.assertEqual(api.__all__, [
+            "Root", "ModelBuilder", "config", "model", "body", "output", "report", "output_report",
+        ])
+        self.assertTrue(all(hasattr(api, name) for name in api.__all__))
+
     def test_json_fields_round_trip_through_python_parameters(self):
         generator = import_generator("escaped_fields")
         tree = generator.build_tree([
@@ -430,6 +450,8 @@ class GeneratedApiTests(unittest.TestCase):
         )
 
         self.assertTrue(hasattr(api_module, "material_sum_mooney_rivlin"))
+        self.assertIn("material_sum_mooney_rivlin", api_module.__all__)
+        self.assertNotIn("models_mooney_rivlin", api_module.__all__)
         self.assertFalse(hasattr(api_module, "models_mooney_rivlin"))
         self.assertEqual(
             generated_module.Root.Materials.MaterialSum.Models.MooneyRivlin(c1=2.0).as_dict(),

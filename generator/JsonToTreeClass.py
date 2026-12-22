@@ -1637,7 +1637,7 @@ def api_shortcut_name_options(path, rules):
 
     return []
 
-def generated_api_shortcut_factories_text(class_entries, api_names, rules, extra_used=None):
+def generated_api_shortcut_factories_text(class_entries, api_names, rules, extra_used=None, *, exports=None):
     used = set(api_names.values()) | set(extra_used or ()) | {"config", "model"}
     lines = []
 
@@ -1646,6 +1646,8 @@ def generated_api_shortcut_factories_text(class_entries, api_names, rules, extra
             if name in used:
                 continue
             used.add(name)
+            if exports is not None:
+                exports.append(name)
             lines.append(
                 f"""
 def {name}(*args, **kwargs):
@@ -2302,6 +2304,7 @@ def generated_api_text(root, generator_overrides=None):
 
     overrides = normalized_generator_overrides(generator_overrides)
     builder = overrides["builder"]
+    exports = ["Root", "ModelBuilder", "config", "model", *builder.get("helpers", ()), *root.record_helpers]
     class_paths = {
         api_class_expr(path): path
         for path, _node in class_entries
@@ -2311,6 +2314,7 @@ def generated_api_text(root, generator_overrides=None):
         if not entry["exported"]:
             continue
         api_name = entry["api_custom_name"] or entry["api_generated_name"]
+        exports.append(api_name)
         path = class_paths[entry["class_path"]]
         class_path = api_class_expr(path)
         factory_lines.append(
@@ -2365,7 +2369,9 @@ def {api_name}(*args, **kwargs):
         api_names,
         overrides["factory_names"],
         extra_used=reserved,
+        exports=exports,
     )
+    public_names = [name for name in dict.fromkeys(exports) if not name.startswith("_")]
     return f'''"""User-friendly factories for the generated Root class.
 
 This file is generated from the same schema tree as generated_class.py.
@@ -2606,7 +2612,9 @@ def model(**kwargs):
 
 {builder_helpers}
 {factories}
-{shortcut_factories}'''
+{shortcut_factories}
+__all__ = {json.dumps(public_names, indent=4)}
+'''
 
 def generate(
     schema_file=DEFAULT_SCHEMA_FILE,
