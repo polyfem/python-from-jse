@@ -65,7 +65,8 @@ def _required_fields_hint(payload, rules):
     return None
 
 
-def _apply_export_rules(payload, rules):
+def _apply_export_rules(payload, rules, *, keep_defaults_when=None):
+    keep_defaults = keep_defaults_when and payload.get(keep_defaults_when)
     for path, rule in rules:
         for parent, key in _backend_fields(payload, path):
             value = parent[key]
@@ -75,6 +76,9 @@ def _apply_export_rules(payload, rules):
                 if guard is None or (isinstance(item, dict) and guard not in item):
                     parent[key] = item
                     value = item
+            # Explicit defaults and empty objects can override inherited settings.
+            if keep_defaults:
+                continue
             if ("default" in rule and value == rule["default"]) or (
                 rule.get("omit_empty") and isinstance(value, dict) and not value
             ):
@@ -190,9 +194,17 @@ def backend_export_text(schema, rules, id_producers=()):
             raise ValueError(f"Expected one schema default at backend export field {pointer!r}")
         return values[0]
 
-    unknown = rules.keys() - {"settings_profiles", "file_paths", "rename_fields", "required_field_hints", "runtime_defaults", "unwrap_singletons", "unwrap_singletons_without", "omit_defaults", "omit_empty_objects"}
+    unknown = rules.keys() - {
+        "settings_profiles", "file_paths", "rename_fields", "required_field_hints", "runtime_defaults",
+        "unwrap_singletons", "unwrap_singletons_without", "omit_defaults", "omit_empty_objects", "keep_defaults_when",
+    }
     if unknown:
         raise ValueError(f"Unknown backend export rules: {sorted(unknown)}")
+    keep_defaults_when = rules.get("keep_defaults_when")
+    if "keep_defaults_when" in rules:
+        if not isinstance(keep_defaults_when, str) or "/" in keep_defaults_when:
+            raise ValueError("keep_defaults_when must name a top-level field")
+        field_path("/" + keep_defaults_when)
     hints = []
     for section, discriminator in rules.get("required_field_hints", {}).items():
         if "/" in section or not isinstance(discriminator, str) or "/" in discriminator:
@@ -267,7 +279,7 @@ def backend_export_text(schema, rules, id_producers=()):
         + "\n\ndef apply_backend_export(payload):\n"
         + '    """Apply the configured backend rules to a private JSON snapshot in place."""\n'
         + "    apply_backend_renames(payload)\n"
-        + "    _apply_export_rules(payload, _BACKEND_EXPORT_RULES)\n"
+        + f"    _apply_export_rules(payload, _BACKEND_EXPORT_RULES, keep_defaults_when={keep_defaults_when!r})\n"
         + "\n\n" + getsource(_without_nulls)
         + f"\n_SETTINGS_PROFILES = {pformat(profiles)}\n"
         + f"_FILE_ROOT_FIELD = {file_options.get('root_field')!r}\n"

@@ -144,7 +144,25 @@ class GeneratorRunnerTests(unittest.TestCase):
                 self.assertEqual(payload["opts"], {"rank": default})
                 self.assertEqual(payload["data"], [None])
 
+            # A value equal to the schema default can still override an inherited value.
+            config = json.loads(rules.read_text(encoding="utf-8"))
+            config["keep_defaults_when"] = "inherits"
+            rules.write_text(json.dumps(config), encoding="utf-8")
+            self.assertEqual(0, runner.main(args))
+            generated = module_from_generated_text(output.read_text(encoding="utf-8"))
+            inherited = {"inherits": "base.json", "opts": {"rank": 4}, "groups": [{"scores": [8]}]}
+            self.assertEqual(generated.export_backend_settings(inherited),
+                             {"inherits": "base.json", "opts": {"level": 4}, "groups": {"scores": 8}})
+            self.assertEqual(generated.export_backend_settings({"opts": {"level": 4}}), {})
+            self.assertEqual(generated.export_backend_settings({"inherits": "base.json", "opts": {}}),
+                             {"inherits": "base.json", "opts": {}})
+
             previous = output.read_bytes()
+            rules.write_text('{"keep_defaults_when": "missing"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "/missing"):
+                runner.main(args)
+            self.assertEqual(previous, output.read_bytes())
+
             rules.write_text('{"omit_defaults": {"/opts": ["removed"]}}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "/opts/removed"):
                 runner.main(args)
