@@ -778,7 +778,7 @@ class JsonToTreeClass(object):
         self.max = None
         self.type_name = None
         self.variant_fields = None
-        self.required_field_sets = []
+        self.field_sets = []
         self.pending_variant_fields = {}
         self.pending_list_item_fields = {}
 
@@ -802,7 +802,7 @@ class JsonToTreeClass(object):
         cloned.max = self.max
         cloned.type_name = self.type_name
         cloned.variant_fields = list(self.variant_fields) if self.variant_fields is not None else None
-        cloned.required_field_sets = [list(fields) for fields in self.required_field_sets]
+        cloned.field_sets = self.field_sets.copy()
         if include_pending:
             cloned.pending_variant_fields = {
                 key: value.clone(key, include_pending=False, _seen=_seen)
@@ -1006,9 +1006,21 @@ class JsonToTreeClass(object):
 
         return self, None
 
+    @property
+    def required_field_sets(self):
+        # check_required historically reports distinct, nonempty groups only.
+        groups = []
+        for fields in self.field_sets:
+            required = fields["required"]
+            if required and required not in groups:
+                groups.append(required)
+        return groups
+
     def class_generator(self, path = "Root"):
         assert isinstance(self.name, str)
-        required_field_sets = self.required_field_sets if len(self.required_field_sets) > 1 else None
+        required_field_sets = self.required_field_sets
+        if len(required_field_sets) < 2:
+            required_field_sets = None
         class_builder = ClassGenerator(
             self.name,
             self.doc,
@@ -1339,6 +1351,26 @@ def validate_api_function_name(name):
         raise ValueError(f"Invalid API function name: {name!r}")
     return name
 
+def list_lengths(node):
+    """List bounds keyed by JSON field name, with /* for each nested item."""
+    lengths = {}
+
+    def collect(child, path):
+        if child.type == "polymorphic":
+            for variant in child._optional.values():
+                collect(variant, path)
+        elif child.type == "list":
+            bounds = {k: v for k, v in (("min", child.min), ("max", child.max)) if v is not None}
+            if bounds:
+                lengths[path] = bounds
+            for item in child._optional.values():
+                collect(item, path + "/*")
+
+    for name, child in {**node._required, **node._optional}.items():
+        collect(child, name)
+    return lengths
+
+
 def class_tree_manifest(root):
     manifest = []
     locations = {}
@@ -1354,8 +1386,16 @@ def class_tree_manifest(root):
                 schema_path = ".".join(filter(None, (parent_path, node.name)))
         locations[tuple(path)] = (schema_path, node.type)
         entry = {"class_path": api_class_expr(path), "params": api_all_fields(node)}
-        if node.type == "object" and node.type_name:
-            entry.update(schema_path=schema_path, variant=py_function_name(node.type_name))
+        if node.type == "object":
+            if node.type_name:
+                entry.update(schema_path=schema_path, variant=py_function_name(node.type_name))
+            if len(node.field_sets) > 1:
+                entry["alternatives"] = node.field_sets
+            else:
+                entry.update(required=list(node._required), optional=list(node._optional))
+            lengths = list_lengths(node)
+            if lengths:
+                entry["list_lengths"] = lengths
         manifest.append(entry)
     return manifest
 
@@ -1681,24 +1721,18 @@ def generated_api_field_aliases_text(class_entries, suffixes):
 
     return "{\n" + "".join(lines) + "}"
 
-def mark_variant_fields(node, entry):
-    fields = []
-    for key in ("required", "optional", "options"):
-        for field in entry.get(key) or []:
-            if field not in fields:
-                fields.append(field)
+def object_fields(entry):
+    """Keep the optional fields belonging to each required alternative."""
+    optional = (entry.get("optional") or []) + (entry.get("options") or [])
+    return {"required": list(entry.get("required") or []), "optional": list(dict.fromkeys(optional))}
 
+
+def mark_variant_fields(node, group):
+    if group not in node.field_sets:
+        node.field_sets.append(group)
+    fields = group["required"] + group["optional"]
     if fields:
-        if node.variant_fields is None:
-            node.variant_fields = []
-        for field in fields:
-            if field not in node.variant_fields:
-                node.variant_fields.append(field)
-
-def mark_required_field_set(node, entry):
-    required_fields = list(entry.get("required") or [])
-    if required_fields and required_fields not in node.required_field_sets:
-        node.required_field_sets.append(required_fields)
+        node.variant_fields = list(dict.fromkeys((node.variant_fields or []) + fields))
 
 def replace_field(target, field_name, field_node):
     cloned = field_node.clone(field_name, include_pending=False)
@@ -1789,13 +1823,9 @@ def build_tree(schema_entries, spec_dir=None, include_dirs=None, *, excluded_pat
     )
     return _tree_from_expanded_schema(schema, excluded_paths, record_helpers)
 
-def _tree_from_expanded_schema(schema, excluded_paths, record_helpers):
+def _tree_from_expanded_schema(schema, excluded_paths, record_helpers, *, named_fields=None):
     root = JsonToTreeClass("root")
-    schema = [
-        filtered_entry(entry, excluded_paths)
-        for entry in schema
-        if not should_skip_pointer(entry.get("pointer", "/"), excluded_paths)
-    ]
+    schema = [entry for entry in schema if not should_skip_pointer(entry.get("pointer", "/"), excluded_paths)]
 
     def ensure_pointer(root_node, pointer):
         if pointer == "/":
@@ -1816,7 +1846,8 @@ def _tree_from_expanded_schema(schema, excluded_paths, record_helpers):
         ensure_pointer(root, entry.get("pointer", "/"))
 
     type_list = ["object", "int", "float", "list", "string", "bool", "file"]
-    for entry in schema:
+    for raw in schema:
+        entry = filtered_entry(raw, excluded_paths)
         entry_type = entry.get('type')
         if entry_type not in type_list:
             raise ValueError(f'Type "{entry_type}" is not supported by the system. \nAcceptable types: {type_list}')
@@ -1938,8 +1969,12 @@ def _tree_from_expanded_schema(schema, excluded_paths, record_helpers):
                 replacement_node = polymorph
 
         if entry_type == "object":
-            mark_variant_fields(path, entry)
-            mark_required_field_set(path, entry)
+            group = object_fields(raw)
+            # Python exclusions do not change the backend's required fields.
+            if named_fields is not None and "type_name" in raw:
+                variants = named_fields.setdefault(raw["pointer"], {})
+                variants.setdefault(raw["type_name"], []).append(group)
+            mark_variant_fields(path, group if entry == raw else object_fields(entry))
 
         if entry.get('required'):
             for value in entry['required']:
@@ -2662,8 +2697,10 @@ def generate_into(
         include_dirs=include_spec_dirs,
         excluded_paths=generator_overrides["exclude_paths"],
     )
+    named_fields = {}
     root = _tree_from_expanded_schema(
         expanded_schema, generator_overrides["exclude_paths"], generator_overrides["record_helpers"],
+        named_fields=named_fields,
     )
     for pointer in generator_overrides["string_candidate_paths"]:
         node, _ = root.find_var(pointer_parts(pointer))
@@ -2674,7 +2711,10 @@ def generate_into(
     export_rules = generator_overrides["backend_export"]
     if export_rules is not None or id_producers:
         backend_export_text = _load_local_symbol("backend_export", "backend_export_text")
-        generated_class += backend_export_text(expanded_schema, {} if export_rules is None else export_rules, id_producers)
+        generated_class += backend_export_text(
+            expanded_schema, export_rules if export_rules is not None else {}, id_producers,
+            named_fields=named_fields,
+        )
     generated_api = generated_api_text(root, generator_overrides)
     output_file = Path(output_file)
     output_file.parent.mkdir(parents=True, exist_ok=True)

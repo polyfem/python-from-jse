@@ -172,12 +172,16 @@ def _file_path_rules(entries, producers, options, field_path):
     return [(path, profile, fallback) for path, (profile, fallback) in rules.items()]
 
 
-def backend_export_text(schema, rules, id_producers=()):
+def backend_export_text(schema, rules, id_producers=(), *, named_fields=None):
     if not isinstance(rules, dict):
         raise ValueError("Backend export rules must be a JSON object")
     entries = {}
+    # Direct callers may supply just the raw schema, without a compiled class tree.
+    variants_by_path = {} if named_fields is None else named_fields
     for entry in schema:
         entries.setdefault(entry["pointer"], []).append(entry)
+        if named_fields is None and entry.get("type") == "object" and "type_name" in entry:
+            variants_by_path.setdefault(entry["pointer"], {}).setdefault(entry["type_name"], []).append(entry)
     fields = {}
 
     def field_path(pointer, expected_type=None):
@@ -212,12 +216,10 @@ def backend_export_text(schema, rules, id_producers=()):
         field_path(f"/{section}", "list")
         field_path(f"/{section}/*/{discriminator}", "string")
         variants = {}
-        for entry in entries.get(f"/{section}/*", ()):
-            if entry.get("type") == "object" and "type_name" in entry:
-                group = tuple(key for key in entry.get("required", ()) if key != discriminator)
-                alternatives = variants.setdefault(entry["type_name"], [])
-                if group not in alternatives:
-                    alternatives.append(group)
+        for name, field_sets in variants_by_path.get(f"/{section}/*", {}).items():
+            groups = (tuple(key for key in fields.get("required", ()) if key != discriminator)
+                      for fields in field_sets)
+            variants[name] = list(dict.fromkeys(groups))
         hints.append((section, discriminator, variants))
     renames = []
     for pointer, new_key in rules.get("rename_fields", {}).items():

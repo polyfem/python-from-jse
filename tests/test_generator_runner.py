@@ -49,11 +49,75 @@ class GeneratorRunnerTests(unittest.TestCase):
                 ]), encoding="utf-8")
                 runner.main(["--schema-file", str(schema), "--backend-export", str(rules),
                              "--output-file", str(output), "--api-output-file", str(folder / "generated_api.py")])
+                manifest = json.loads((folder / "class_tree_manifest.json").read_text(encoding="utf-8"))
+                probe = next(row for row in manifest if row["class_path"] == "Root.Sensors.Probe")
+                self.assertEqual(probe["params"], ["kind", field, "unit", "samples"])
+                self.assertEqual(probe["alternatives"], [
+                    {"required": ["kind", field, "unit"], "optional": []},
+                    {"required": ["kind", "samples"], "optional": []},
+                ])
+                self.assertNotIn("required", probe)
                 hint = module_from_generated_text(output.read_text(encoding="utf-8")).required_fields_hint
                 self.assertEqual(hint({"sensors": [{"kind": "Probe", "samples": 0}, {"kind": "Probe"}]}),
                                  f"sensors[1] (Probe) requires both {field} and unit, or samples.")
                 self.assertIsNone(hint({"sensors": {"kind": "Probe", field: 0, "unit": "V"}}))
                 self.assertIsNone(hint({"sensors": [None, {"kind": []}, {"kind": "Other"}]}))
+
+    def test_hidden_python_field_remains_in_backend_hint(self):
+        generator = import_generator("hidden_hint")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            schema = folder / "spec.json"
+            schema.write_text(json.dumps([
+                {"pointer": "/", "type": "object", "optional": ["parts"]},
+                {"pointer": "/parts", "type": "list"},
+                {"pointer": "/parts/*", "type": "object", "type_name": "Part", "required": ["kind", "serial"]},
+                {"pointer": "/parts/*/kind", "type": "string"},
+                {"pointer": "/parts/*/serial", "type": "int"},
+            ]), encoding="utf-8")
+            code = generator.generate(
+                schema, folder / "generated_class.py", folder / "generated_api.py",
+                generator_overrides={
+                    "exclude_paths": ["/parts/*/serial"],
+                    "backend_export": {"required_field_hints": {"parts": "kind"}},
+                },
+            )
+            manifest = json.loads((folder / "class_tree_manifest.json").read_text(encoding="utf-8"))
+            part = next(row for row in manifest if row["class_path"] == "Root.Parts.Part")
+            self.assertEqual(part["required"], ["kind"])
+            hint = module_from_generated_text(code).required_fields_hint
+            self.assertEqual(hint({"parts": [{"kind": "Part"}]}), "parts[0] (Part) requires serial.")
+
+    def test_manifest_keeps_per_alternative_fields_and_nested_list_lengths(self):
+        generator = import_generator("manifest_constraints")
+        schema = [
+            {"pointer": "/", "type": "object", "required": ["regions"], "optional": ["count"]},
+            {"pointer": "/count", "type": "int", "min": 0, "max": 3},
+            {"pointer": "/regions", "type": "list", "min": 0},
+            {"pointer": "/regions/*", "type": "object", "#type_name": "box",
+             "required": ["corners"], "optional": ["relative"]},
+            {"pointer": "/regions/*", "type": "object", "#type_name": "span",
+             "required": ["start"], "optional": ["width"]},
+            {"pointer": "/regions/*", "type": "object", "#type_name": "span",
+             "required": ["end"], "optional": ["height"]},
+            {"pointer": "/regions/*/corners", "type": "list", "min": 2, "max": 2},
+            {"pointer": "/regions/*/corners/*", "type": "list", "max": 3},
+            {"pointer": "/regions/*/corners/*/*", "type": "float"},
+            {"pointer": "/regions/*/relative", "type": "bool", "default": False},
+            *({"pointer": f"/regions/*/{name}", "type": "float"} for name in ("start", "end", "width", "height")),
+        ]
+        root = generator.build_tree(schema)
+        rows = {row["class_path"]: row for row in generator.class_tree_manifest(root)}
+        self.assertEqual(rows["Root"]["list_lengths"], {"regions": {"min": 0}})
+        box = rows["Root.Regions.Box"]
+        self.assertEqual(box["required"], ["corners"])
+        self.assertEqual(box["optional"], ["relative"])
+        self.assertEqual(box["list_lengths"], {"corners": {"min": 2, "max": 2}, "corners/*": {"max": 3}})
+        self.assertEqual(rows["Root.Regions.Span"]["alternatives"], [
+            {"required": ["start"], "optional": ["width"]},
+            {"required": ["end"], "optional": ["height"]},
+        ])
+        self.assertNotIn("list_lengths", rows["Root.Regions.Span"])
 
     def test_file_paths_follow_typed_fields_of_registered_id_sources(self):
         runner = import_runner("generate_file_paths")

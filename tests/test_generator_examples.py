@@ -50,6 +50,8 @@ class GeneratorExamplesTests(unittest.TestCase):
             {
                 "class_path": "Root.Output",
                 "params": ["directory", "selected_item_id", "format"],
+                "required": [],
+                "optional": ["directory", "selected_item_id", "format"],
             },
             class_manifest,
         )
