@@ -39,6 +39,42 @@ class FullSpecSmokeTests(unittest.TestCase):
         runner = import_runner("full_spec_project_config")
         self.config = runner.merged_generator_overrides(PROJECT_CONFIG, POLYFEM_ALIASES_PATH)
 
+    def test_material_inference_and_legacy_choices(self):
+        generator = import_generator("full_spec_material_inference")
+        root = generator.build_tree(
+            json.loads(FULL_SPEC_SCHEMA_FILE.read_text(encoding="utf-8")),
+            spec_dir=FULL_SPEC_SCHEMA_FILE.parent,
+            include_dirs=POLYFEM_INCLUDE_SPEC_DIRS,
+            excluded_paths=self.config["exclude_paths"],
+            record_helpers=self.config["record_helpers"],
+        )
+        classes = module_from_generated_text(generator.generated_class_text(root))
+        api = module_from_generated_api_text(generator.generated_api_text(root, self.config), classes.Root)
+
+        def material(**fields):
+            return api.config(materials=[fields]).as_dict()["materials"][0]
+
+        spaces = {"displacement_space_id": 0, "pressure_space_id": 1}
+        for pair in ({"E": 10.0, "nu": 0.25}, {"lambda": 4.0, "mu": 3.0}, {"lambda_": 4.0, "mu": 3.0}):
+            expected = {"lambda" if k == "lambda_" else k: v for k, v in pair.items()}
+            self.assertEqual(material(**spaces, **pair),
+                             {"type": "IncompressibleLinearElasticity", **spaces, **expected})
+            with self.assertRaisesRegex(TypeError, "Multiple.*NeoHookean.*LinearElasticity.*type"):
+                material(**pair)
+        with self.assertRaisesRegex(TypeError, "No .*variant.*E.*nu"):
+            material(E=10.0)
+        with self.assertRaisesRegex(TypeError, "Unknown.*NotAMaterial"):
+            material(type="NotAMaterial", E=10.0, nu=0.25)
+        with self.assertRaisesRegex(TypeError, "No .*variant.*typo"):
+            material(typo=10.0)
+
+        # Explicit types can be completed later. Existing successful ties keep their order.
+        self.assertEqual(material(type="NeoHookean", E=10.0), {"type": "NeoHookean", "E": 10.0})
+        self.assertEqual(material(type="Helmholtz", k=2.0)["type"], "Helmholtz")
+        self.assertEqual(material(k=2.0)["type"], "VolumePenalty")
+        self.assertEqual(material(k1=1.0, k2=2.0)["type"], "HGOFiber")
+        self.assertEqual(material(c1=1.0, c2=2.0, c3=0.1, d1=0.2)["type"], "MooneyRivlin3Param")
+
     def test_generated_api_wraps_contact_json_like_shapes_from_full_spec(self):
         generator = import_generator("json_to_tree_generated_api_contact_shapes")
         with open(FULL_SPEC_SCHEMA_FILE, encoding="utf-8") as f:

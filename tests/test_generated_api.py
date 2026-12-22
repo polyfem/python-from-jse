@@ -91,6 +91,48 @@ class GeneratedApiTests(unittest.TestCase):
         self.assertEqual(api.config(**cfg.as_dict()).as_dict(), cfg.as_dict())
         self.assertEqual(steps[0], {"from_": 1})
 
+    def test_variant_inference_uses_each_declaration_for_lists_and_objects(self):
+        generator = import_generator("grouped_variants")
+        for is_list in (True, False):
+            with self.subTest(is_list=is_list):
+                path = "/action/*" if is_list else "/action"
+                schema = [{"pointer": "/", "type": "object", "optional": ["action"]}]
+                if is_list:
+                    schema.append({"pointer": "/action", "type": "list"})
+                schema.extend([
+                    {"pointer": path, "type": "object", "type_name": "Idle", "required": ["type"]},
+                    {"pointer": path, "type": "object", "type_name": "Move",
+                     "required": ["type", "from", "speed"], "optional": ["slow"]},
+                    {"pointer": path, "type": "object", "type_name": "Move",
+                     "required": ["type", "to"], "optional": ["fast"]},
+                    {"pointer": path + "/type", "type": "string", "options": ["Move", "Idle"]},
+                    {"pointer": path + "/from", "type": "int"},
+                    {"pointer": path + "/to", "type": "int"},
+                    {"pointer": path + "/speed", "type": "int", "default": 1},
+                    {"pointer": path + "/slow", "type": "bool"},
+                    {"pointer": path + "/fast", "type": "bool"},
+                ])
+                classes = generator.build_tree(schema)
+                root = module_from_generated_text(generator.generated_class_text(classes)).Root
+                api = module_from_generated_api_text(generator.generated_api_text(classes), root)
+
+                def build(fields):
+                    config = api.config(action=[fields] if is_list else fields).as_dict()["action"]
+                    return config[0] if is_list else config
+
+                for start in ("from", "from_"):
+                    data = {start: 0, "slow": False}
+                    result = build(data)
+                    self.assertEqual(result["type"], "Move")
+                    self.assertEqual(result["from"], 0)
+                    self.assertIs(result["slow"], False)
+                    self.assertEqual(data, {start: 0, "slow": False})
+                self.assertEqual(build({"to": 0, "fast": True})["type"], "Move")
+                with self.assertRaisesRegex(TypeError, "fast.*from"):
+                    build({"from": 0, "fast": True})
+                with self.assertRaisesRegex(TypeError, "from.*from_"):
+                    build({"from": 1, "from_": 2})
+
     def test_list_edits_from_both_sides_share_one_source_until_config(self):
         generator = import_generator("shared_vectors")
         tree = generator.build_tree([

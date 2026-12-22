@@ -1626,6 +1626,22 @@ def generated_api_variants_text(class_entries, node_type):
 
     return "{\n" + "".join(lines) + "}"
 
+def generated_api_field_sets_text(class_entries):
+    """Preserve each alternative's required and allowed JSON keys for inference."""
+    lines = []
+    for path, node in class_entries:
+        if len(node.field_sets) < 2:
+            continue
+        required = set(api_required_fields(node))
+        groups = tuple(
+            (tuple(key for key in group["required"] if key in required),
+             tuple(group["required"] + group["optional"]))
+            for group in node.field_sets
+        )
+        lines.append(f"    {api_class_expr(path)}: {groups!r},\n")
+    return "{\n" + "".join(lines) + "}"
+
+
 def generated_api_class_type_names_text(class_entries):
     lines = []
 
@@ -2467,6 +2483,7 @@ _FIELD_ALIASES = {field_aliases_text}
 _LIST_DIRECT_PRIMITIVE_TYPES = {list_direct_primitive_types_text}
 _LIST_VARIANTS = {list_variants_text}
 _POLYMORPHIC_VARIANTS = {polymorphic_variants_text}
+_VARIANT_FIELD_SETS = {generated_api_field_sets_text(class_entries)}
 _CLASS_TYPE_NAMES = {class_type_names_text}
 
 
@@ -2554,6 +2571,18 @@ def _wrap_list_item(wrapper, item):
     return _construct(_select_variant(item, variants), **item)
 
 
+def _variant_keys(cls, keys):
+    """Compare JSON keys without changing the caller's dictionary."""
+    aliases = _FIELD_ALIASES.get(cls)
+    if aliases:
+        keys = {{aliases.get(key, key) for key in keys}}
+    names = _FIELD_NAMES.get(cls)
+    if names:
+        reverse = {{name: key for key, name in names.items()}}
+        keys = {{reverse.get(key, key) for key in keys}}
+    return keys
+
+
 def _select_variant(data, variants):
     if not variants:
         raise TypeError(f"No generated variants are available for {{data!r}}")
@@ -2566,6 +2595,7 @@ def _select_variant(data, variants):
 
     keys = set(data)
     best_cls = None
+    best_fields = ()
     best_score = (-1, -1)
     for cls, _type_name, required, fields in variants:
         # Variant metadata uses JSON keys even for calls made with Python keywords.
@@ -2578,12 +2608,46 @@ def _select_variant(data, variants):
         score = (len(required), len(present.intersection(fields)))
         if score > best_score:
             best_cls = cls
+            best_fields = fields
             best_score = score
 
-    if best_cls is not None:
+    # Keep successful choices, including the existing tie order. A partial match
+    # can otherwise send unrelated keywords to a default-only constructor.
+    if best_cls is not None and (
+        best_cls in _LIST_VARIANTS or best_cls in _POLYMORPHIC_VARIANTS
+        or _variant_keys(best_cls, keys).issubset(best_fields)
+    ):
         return best_cls
 
-    raise TypeError(f"Could not choose a generated variant for keys {{sorted(keys)!r}}")
+    if type_value is not None and builtins.all(cls in _CLASS_TYPE_NAMES for cls, *_ in variants):
+        raise TypeError(f"Unknown generated variant type {{type_value!r}} for keys {{sorted(keys)!r}}")
+
+    matches = []
+    missing = set()
+    for cls, type_name, required, fields in variants:
+        present = _variant_keys(cls, keys)
+        for needed, allowed in _VARIANT_FIELD_SETS.get(cls, ((required, fields),)):
+            if not present.issubset(allowed):
+                continue
+            absent = set(needed) - present
+            if not absent:
+                matches.append((cls, type_name or cls.__name__))
+                break
+            if len(absent) == 1:
+                missing.update(absent)
+
+    if len(matches) == 1:
+        return matches[0][0]
+    if matches:
+        choices = ", ".join(name for _, name in matches)
+        raise TypeError(
+            f"Multiple generated variants match keys {{sorted(keys)!r}} ({{choices}}). "
+            "Specify 'type' or use an explicit factory."
+        )
+    hint = "Check the field names and required combinations."
+    if missing:
+        hint = f"Possible missing fields: {{sorted(missing)!r}}."
+    raise TypeError(f"No generated variant matches keys {{sorted(keys)!r}}. {{hint}}")
 
 
 _CONFIG_SECTION_SHORTCUTS = {shortcuts!r}
