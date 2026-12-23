@@ -122,7 +122,7 @@ class GeneratorRunnerTests(unittest.TestCase):
     def test_file_paths_follow_typed_fields_of_registered_id_sources(self):
         runner = import_runner("generate_file_paths")
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
+            folder = Path(tmp).resolve()
             schema = folder / "spec.json"
             schema.write_text(json.dumps([
                 {"pointer": "/", "type": "object", "optional": ["sites", "output"]},
