@@ -43,8 +43,11 @@ which methods use it. For example, both devices below can record a log entry.
 `same_methods_as` reuses only the method map. Each selection gets a separate
 counter unless listed in `shared_id_counters`. A group uses its first member's
 name internally. A selection with only a `producer` reserves existing IDs.
-Use `api` to put the methods on a different builder scope, or
-`"whole_selection": true` to generate a `<selection>_all` helper.
+Use `api` to expose the same methods in one or more scopes. For example,
+`"api": ["station", "zone"]` on a `zone` producer generates both
+`station.save` and `zone.save` from a single `save` mapping. Including the
+selection's own name enables helpers for its ID-bearing spec variants.
+Use `"whole_selection": true` to generate a `<selection>_all` helper.
 
 Earlier files work unchanged. A bare list or an object with `relationships`,
 `id_groups` and `whole_selections` can use either individual relationships or

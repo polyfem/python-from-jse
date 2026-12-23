@@ -129,8 +129,6 @@ def _selection_rules(config, rules):
             raise ValueError(f"Unknown options for {name}: {sorted(unknown)}")
         if not isinstance(spec.get("producer"), str) or not spec["producer"].strip():
             raise ValueError(f"{name} needs a producer path")
-        if not _identifier(spec.get("api", name)):
-            raise ValueError(f"Invalid api for {name}")
         if not isinstance(spec.get("whole_selection", False), bool):
             raise ValueError(f"{name}.whole_selection must be a boolean")
         if "same_methods_as" in spec:
@@ -150,15 +148,18 @@ def _selection_rules(config, rules):
             continue
         if spec.get("whole_selection"):
             whole.append(name)
-        scope = spec.get("api", name)
+        api = spec.get("api", name)
+        scopes = api if isinstance(api, list) else [api]
+        if not scopes or not all(map(_identifier, scopes)) or len(set(scopes)) != len(scopes):
+            raise ValueError(f"Invalid api for {name}: expected one name or a list of distinct names")
         for method, consumer in _selection_methods(selections, name).items():
-            rows.append({
+            rows.extend({
                 "namespace": name,
                 "producer": producer,
                 "consumer": consumer,
                 "builder_api": f"{scope}.{method}",
                 "status": "required",
-            })
+            } for scope in scopes)
 
     rules["shared_id_counters"] = counters
     return {"relationships": rows, "id_groups": groups, "whole_selections": whole}

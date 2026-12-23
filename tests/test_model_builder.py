@@ -443,6 +443,17 @@ class ModelBuilderTests(unittest.TestCase):
         self.assertEqual(8, pool.allocate("sensor").backend_id)
         self.assertEqual(1, pool.allocate("probe").backend_id)
 
+    def test_one_producer_can_expose_methods_in_multiple_api_scopes(self):
+        selection = {"producer": "sites[*].zone", "methods": {"save": "notes[*].key"}}
+        rows, _ = parse_relationship_config({"zone": {**selection, "api": ["station", "zone"]}})
+        self.assertEqual(["station.save", "zone.save"], [r["builder_api"] for r in rows])
+        self.assertEqual([{"namespace": "zone", "producer": "sites[*].zone", "consumer": "notes[*].key",
+                           "builder_api": scope + ".save", "status": "required"}
+                          for scope in ("station", "zone")], rows)
+        for invalid in ([], ["station", "station"], ["station", "not.valid"], [None], {}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "api"):
+                parse_relationship_config({"zone": {**selection, "api": invalid}})
+
     def test_invalid_named_selections_are_rejected(self):
         sensor = {"producer": "tests", "methods": {"save": "temperature.reading"}}
         probe = {"producer": "tests", "same_methods_as": "sensor"}
