@@ -17,16 +17,38 @@ Without project overrides, `model()` exposes setters for the root fields in
 the supplied spec. A project can pass `--overrides` to select its own builder
 base, helpers and exclusions. The optional `--api-aliases` file accepts
 `shortcuts`, `field_alias_suffixes` and `factory_names` alongside its alias list.
-`--relationships` accepts either a list of relationships or an object with
-`relationships` and optional `id_groups`. Generation validates staged outputs
-before replacing the previous files, including removal of obsolete relationship
-metadata.
+Generation validates staged outputs before replacing the previous files,
+including removal of obsolete relationship metadata.
 
-A relationship used by several namespaces can list their source paths under
-`producers` and each method's target path under `methods`. For example,
-`{"producers": {"camera": "devices[*].key", "meter": "sensors[*].key"}, "methods": {"record": "logs[*].key"}, "status": "required"}`
-defines both `camera.record` and `meter.record`. Use `id_groups` separately to
-specify which namespaces share allocated IDs.
+## ID relationships
+
+Use `--relationships` to describe where each selection gets its ID and
+which methods use it. For example, both devices below can record a log entry.
+
+```json
+{
+  "camera": {
+    "producer": "devices[*].key",
+    "methods": {"record": "logs[*].key"}
+  },
+  "meter": {
+    "producer": "sensors[*].key",
+    "same_methods_as": "camera"
+  },
+  "shared_id_counters": [["camera", "meter"]]
+}
+```
+
+`camera.record` and `meter.record` write their own device IDs to `logs[*].key`.
+`same_methods_as` reuses only the method map. Each selection gets a separate
+counter unless listed in `shared_id_counters`. A group uses its first member's
+name internally. A selection with only a `producer` reserves existing IDs.
+Use `api` to put the methods on a different builder scope, or
+`"whole_selection": true` to generate a `<selection>_all` helper.
+
+Earlier files work unchanged. A bare list or an object with `relationships`,
+`id_groups` and `whole_selections` can use either individual relationships or
+shared `producers` and `methods`. Keep each file in one format.
 
 ## Standalone Usage
 

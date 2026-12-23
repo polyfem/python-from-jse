@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from generator.relationship_store import RelationshipBuilder
+from generator.id_relationships import namespace_groups, parse_relationship_config
+from generator.relationship_store import RelationshipBuilder, SelectionPool
 from tests.generator_test_helpers import RUNNER_PATH
 
 
@@ -357,6 +358,68 @@ class ModelBuilderTests(unittest.TestCase):
         rels.write_text(json.dumps(config))
         result = self.generate("--relationships", rels, success=False)
         self.assertIn("Relationship methods differ between sensor and probe", result.stdout)
+
+    def test_selection_config_generates_the_same_files_as_legacy_rules(self):
+        rels = self.root / "relationships.json"
+        selections = {
+            "reading": {"producer": "tests", "api": "device", "methods": {"save": "temperature.reading"}},
+            "probe": {"producer": "tests", "same_methods_as": "sensor"},
+            "sensor": {"producer": "temperature.reading", "methods": {"sample": "temperature.reading"}},
+            "reserved": {"producer": "tests"},
+            "shared_id_counters": [["sensor", "probe"]],
+        }
+        legacy = {
+            "relationships": [
+                {"namespace": "reading", "producer": "tests", "consumer": "temperature.reading",
+                 "builder_api": "device.save", "status": "required"},
+                {"producers": {"probe": "tests", "sensor": "temperature.reading"},
+                 "methods": {"sample": "temperature.reading"}, "status": "required"},
+            ],
+            "id_groups": {"sensor": {"members": ["sensor", "probe"], "same_methods": True},
+                          "reserved": {"producer": "tests"}},
+        }
+
+        def generate_files(config):
+            rels.write_text(json.dumps(config))
+            self.generate("--relationships", rels)
+            return {p.name: p.read_bytes() for p in self.out.iterdir() if p.is_file()}
+
+        self.assertEqual(generate_files(legacy), generate_files(selections))
+
+    def test_method_reuse_is_independent_of_counter_sharing(self):
+        config = {
+            "sensor": {"producer": "sensors[*].id", "whole_selection": True, "methods": {"save": "logs[*].id"}},
+            "probe": {"producer": "probes[*].id", "same_methods_as": "sensor"},
+            "reserved": {"producer": "labels[*].id"},
+            "shared_id_counters": [["reserved", "sensor"]],
+        }
+        rows, rules = parse_relationship_config(config)
+        self.assertEqual(["sensor"], rules["whole_selections"])
+        self.assertEqual(["sensor.save", "probe.save"], [row["builder_api"] for row in rows])
+        self.assertEqual("probes[*].id", rows[1]["producer"])
+        pool = SelectionPool(namespace_groups(rows, rules))
+        pool.reserve("reserved", 7)
+        self.assertEqual(8, pool.allocate("sensor").backend_id)
+        self.assertEqual(1, pool.allocate("probe").backend_id)
+
+    def test_invalid_named_selections_are_rejected(self):
+        sensor = {"producer": "tests", "methods": {"save": "temperature.reading"}}
+        probe = {"producer": "tests", "same_methods_as": "sensor"}
+        for changes, reason in [
+            ({"probe": {**probe, "same_methods_as": "missing"}}, "same_methods_as"),
+            ({"sensor": {**probe, "same_methods_as": "probe"}}, "Circular"),
+            ({"probe": {**probe, "methods": sensor["methods"]}}, "same_methods_as"),
+            ({"sensor": {"producer": "tests"}}, "methods"),
+            ({"sensor": {**sensor, "methods": {"bad.name": "tests"}}}, "methods"),
+            ({"sensor": {**sensor, "whole_selection": "false"}}, "boolean"),
+            ({"sensor": {**sensor, "method": {}}}, "Unknown options"),
+            ({"shared_id_counters": [["sensor", "missing"]]}, "Unknown"),
+            ({"shared_id_counters": [["sensor", "probe"], ["probe", "sensor"]]}, "repeated"),
+            ({"shared_id_counters": ["sensor", "probe"]}, "at least two"),
+            ({"relationships": []}, "mix"),
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                parse_relationship_config({"sensor": sensor, "probe": probe, **changes})
 
     def test_failed_rule_preserves_outputs_and_removing_config_clears_metadata(self):
         rels = self.root / "relationships.json"
