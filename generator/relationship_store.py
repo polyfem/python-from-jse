@@ -3,7 +3,9 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import lru_cache, partialmethod
+from hashlib import sha256
 import json
+from math import gcd
 from pathlib import Path
 from threading import Lock
 import uuid
@@ -154,32 +156,113 @@ def _bind_payload_from_call(builder_api, args, kwargs):
     raise TypeError("%s requires a payload object or keyword fields" % builder_api)
 
 
+def _stable_bytes(value):
+    """Serialize JSON values without process-specific hashes or object addresses."""
+    def encode(item):
+        if isinstance(item, Path):
+            return str(item)
+        if hasattr(item, "as_dict"):
+            return item.as_dict()
+        if hasattr(item, "tolist"):
+            return item.tolist()
+        raise TypeError(f"Cannot derive a stable ID from {type(item).__name__}")
+
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False, default=encode).encode()
+
+
+class _HashIds:
+    """Model-local identities and occupied labels, separate from live selection matching."""
+
+    def __init__(self, groups, limit):
+        if type(limit) is not int or limit < 1:
+            raise ValueError("hash_id_max must be a positive integer")
+        self.limit = limit
+        self.owners = {}
+        self.counts = {}
+        self.used = {group: set() for group in groups}
+        self.automatic = {group: set() for group in groups}
+
+    def owner_key(self, owner, record, key):
+        if key is not None:
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("key must be a non-empty string")
+            identity = ("key", owner, key)
+        else:
+            # Exclude producer fields so hand-written labels cannot change the owner.
+            values = _payload_dict(record)
+            for _, field, _ in record.id_fields:
+                values.pop(field, None)
+            identity = ("record", owner, sha256(_stable_bytes(values)).hexdigest())
+        count = self.counts.get(identity, 0)
+        if key is not None and count:
+            raise ValueError(f"Duplicate key {key!r} for {owner}")
+        return identity, count
+
+    def candidate(self, group, namespace, owner, values, pending):
+        seed = _stable_bytes(["selection-v1", self.owners.get(owner), namespace, values])
+        used = self.used[group]
+
+        def number(index):
+            digest = sha256(seed + index.to_bytes(4, "big")).digest()
+            return 1 + int.from_bytes(digest[:8], "big") % self.limit
+
+        label = number(0)
+        if label not in used and label not in pending:
+            return label
+        # A stride coprime to the range visits every label before repeating.
+        stride = number(1)
+        while gcd(stride, self.limit) != 1:
+            stride += 1
+        for _ in range(self.limit - 1):
+            label = 1 + (label - 1 + stride) % self.limit
+            if label not in used and label not in pending:
+                return label
+        raise ValueError(f"No available hash ID for {namespace}")
+
+
 class SelectionPool:
-    def __init__(self, groups):
+    def __init__(self, groups, *, hash_id_max=None):
         self._groups = dict(groups)
         self._next_backend_id = dict.fromkeys(self._groups.values(), 1)
         self._pending = {group: [] for group in self._next_backend_id}
+        self._hash_ids = _HashIds(self._groups.values(), hash_id_max) if hash_id_max is not None else None
         self._lock = Lock()
 
-    def reserve(self, namespace, backend_id):
-        """Advance the group counter without creating a selection reference."""
+    def _check_explicit(self, namespace, label):
+        if self._hash_ids is None:
+            return
         group = self._groups[namespace]
         with self._lock:
-            self._next_backend_id[group] = max(self._next_backend_id[group], backend_id + 1)
+            if label in self._hash_ids.automatic[group] or label in self._pending[group]:
+                raise ValueError(f"{namespace} ID {label} is already assigned automatically")
+            if label > self._hash_ids.limit:
+                raise ValueError(f"{namespace} ID {label} exceeds {self._hash_ids.limit}")
+
+    def reserve(self, namespace, backend_id):
+        """Reserve a known label without creating a selection reference."""
+        group = self._groups[namespace]
+        with self._lock:
+            if self._hash_ids is not None:
+                self._hash_ids.used[group].add(backend_id)
+            else:
+                self._next_backend_id[group] = max(self._next_backend_id[group], backend_id + 1)
 
     def allocate(self, namespace, *, name=None, backend_id=None, mesh_uuid=None):
         with self._assign(namespace, name=name, backend_id=backend_id, mesh_uuid=mesh_uuid) as ref:
             return ref
 
     @contextmanager
-    def _assign(self, namespace, *, name=None, backend_id=None, mesh_uuid=None):
+    def _assign(self, namespace, *, name=None, backend_id=None, mesh_uuid=None, values=None):
         """Hold an ID while its selection is written. Commit it only on success."""
         if namespace not in self._groups:
             raise ValueError("unsupported selection namespace: %r" % namespace)
         group = self._groups[namespace]
         pending = self._pending[group]
+        automatic = backend_id is None
         with self._lock:
-            if backend_id is None:
+            if automatic and self._hash_ids is not None:
+                backend_id = self._hash_ids.candidate(group, namespace, mesh_uuid, values, pending)
+            elif automatic:
                 backend_id = max(self._next_backend_id[group], max(pending, default=0) + 1)
             elif not isinstance(backend_id, int):
                 raise TypeError("selection backend_id must be an int")
@@ -189,7 +272,13 @@ class SelectionPool:
         try:
             yield SelectionRef(uuid=str(uuid.uuid4()), namespace=namespace, backend_id=backend_id,
                                name=name, mesh_uuid=mesh_uuid)
-            self.reserve(namespace, backend_id)
+            if self._hash_ids is None:
+                self.reserve(namespace, backend_id)
+            else:
+                with self._lock:
+                    self._hash_ids.used[group].add(backend_id)
+                    if automatic:
+                        self._hash_ids.automatic[group].add(backend_id)
         finally:
             with self._lock:
                 pending.remove(backend_id)
@@ -221,6 +310,7 @@ class RelationshipStore:
 
     def __init__(self, groups, relationships, selection_pool=None):
         self._selection_pool = selection_pool or SelectionPool(groups)
+        self._hash_ids = getattr(self._selection_pool, "_hash_ids", None)
         self._selection_refs = {}
         self._relationships_by_api = {}
         for item in relationships:
@@ -245,7 +335,8 @@ class RelationshipStore:
         if backend_id is None:
             backend_id = next((label for fields, label in definitions
                                if _snapshot(fields) == _snapshot(values)), None)
-        with self._selection_pool._assign(namespace, backend_id=backend_id, mesh_uuid=owner) as ref:
+        options = {"values": values} if self._hash_ids is not None and values else {}
+        with self._selection_pool._assign(namespace, backend_id=backend_id, mesh_uuid=owner, **options) as ref:
             yield ref
         self._selection_refs[ref.uuid] = ref
         self._selection_definitions.setdefault((owner, namespace, field), []).append((values, ref.backend_id))
@@ -329,13 +420,19 @@ class RelationshipBuilder(RelationshipStore):
     """Build records and their ID bindings from a generated relationship manifest."""
 
     def __init__(self, api_module, *, methods, handle_bases=(), manifest_path=None, relationships=None,
-                 selection_pool=None, namespaces=None, selection_helper_rules=None):
+                 selection_pool=None, namespaces=None, selection_helper_rules=None, id_strategy="counter"):
         self._api = api_module
         manifest = read_builder_manifest(api_module, manifest_path)
         if namespaces is None:
             namespaces = manifest.get("namespaces", {})
         if relationships is None:
             relationships = manifest.get("relationships", ())
+        if id_strategy == "hash":
+            if selection_pool is not None:
+                raise ValueError("Specify either selection_pool or id_strategy='hash'")
+            selection_pool = SelectionPool(namespaces, hash_id_max=manifest.get("hash_id_max", 2**31 - 1))
+        elif id_strategy != "counter":
+            raise ValueError("id_strategy must be 'counter' or 'hash'")
         super().__init__(namespaces, relationships, selection_pool)
         if selection_helper_rules is None:
             selection_helper_rules = manifest.get("selection_rules", {})
@@ -378,20 +475,32 @@ class RelationshipBuilder(RelationshipStore):
             raise ValueError(f"Expected one producer field for {owner} in namespace {namespace!r}, got {fields}")
         return fields[0]
 
-    def _reserve_record_ids(self, owner, record, validate_id=None):
+    def _reserve_record_ids(self, owner, record, validate_id=None, shared_namespace=None):
         ids = list(existing_ids(_payload_dict(record), self._record_fields.get(owner, ())))
         if validate_id is not None:
             for namespace, label in ids:
                 validate_id(namespace, label)
+        if self._hash_ids is not None:
+            for namespace, label in ids:
+                if namespace != shared_namespace:
+                    self._selection_pool._check_explicit(namespace, label)
         for namespace, label in ids:
             self._selection_pool.reserve(namespace, label)
 
-    def _register_record(self, owner, record, *, validate_id=None):
+    def _register_record(self, owner, record, *, validate_id=None, key=None, shared_namespace=None):
         if not isinstance(record, _Record):
             record = _Record(record)
         record.track_ids(self._record_fields.get(owner, ()))
-        self._reserve_record_ids(owner, record, validate_id)
+        if self._hash_ids is not None:
+            identity, count = self._hash_ids.owner_key(owner, record, key)
+        elif key is not None:
+            raise ValueError("key requires id_strategy='hash'")
+        self._reserve_record_ids(owner, record, validate_id, shared_namespace)
         owner_id = str(uuid.uuid4())
+        if self._hash_ids is not None:
+            self._hash_ids.owners[owner_id] = (identity, count)
+            self._hash_ids.counts[identity] = count + 1
+            record.owner_id = owner_id
         self._records[owner_id] = record
         return owner_id
 
@@ -421,6 +530,9 @@ class RelationshipBuilder(RelationshipStore):
         if tag not in tags or tag <= 0:
             raise ValueError("Expected a positive tag from the selection")
 
+        if self._hash_ids is not None:
+            for label in tags:
+                self._selection_pool._check_explicit(namespace, label)
         with self._selection_pool._assign(namespace, backend_id=tag, mesh_uuid=owner_id) as ref:
             if _payload_dict(self._records[owner_id]).get(field) != fields:
                 self._write_selection_field(owner_id, field, factory(**fields), append=False)
@@ -431,6 +543,8 @@ class RelationshipBuilder(RelationshipStore):
         return self._selection_handle(ref)
 
     def _label_record(self, record, field, namespace, *, label=None, owner_id=None):
+        if self._hash_ids is not None and owner_id is None:
+            owner_id = record.owner_id
         ref = self._allocate_selection(namespace, backend_id=label, mesh_uuid=owner_id)
         set_payload_field(record, field, ref.backend_id)
         return self._selection_handle(ref)
@@ -448,6 +562,8 @@ class RelationshipBuilder(RelationshipStore):
         rule = self._selection_helper_rules[method]
         fields = dict(fields)
         key = rule.get("id_field", "id")
+        if self._hash_ids is not None and type(fields.get(key)) is int:
+            self._selection_pool._check_explicit(rule["namespace"], fields[key])
         if "same_as" in fields and "same_as" not in rule["allowed_fields"]:
             if rule["namespace"] not in self._shareable_namespaces:
                 raise ValueError(f"same_as is not enabled for {rule['namespace']} selections")

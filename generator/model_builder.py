@@ -71,6 +71,11 @@ def builder_api_manifest_from_inputs(
         class_tree_manifest, relationships, whole_selections=rules.get("whole_selections", ()),
     )
     extras = {key: rules[key] for key in ("handle_scopes", "shareable_namespaces") if key in rules}
+    if "hash_id_max" in rules:
+        limit = rules["hash_id_max"]
+        if type(limit) is not int or limit < 1:
+            raise ValueError("hash_id_max must be a positive integer")
+        extras["hash_id_max"] = limit
     if scopes:
         for scope in scopes:
             extras[scope + "_methods"] = sorted(methods_by_scope.get(scope, []))

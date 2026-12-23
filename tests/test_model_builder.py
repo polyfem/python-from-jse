@@ -81,6 +81,55 @@ class ModelBuilderTests(unittest.TestCase):
         expected = {"humidity": {"percent": 12}}
         self.assertEqual([expected, expected], result)
 
+    def test_hash_id_pool_handles_collisions_pending_writes_and_exhaustion(self):
+        pool = SelectionPool({"sensor": "logs", "meter": "logs", "zone": "zone"}, hash_id_max=6)
+        pool.reserve("sensor", 1)
+        ids = {pool.allocate("meter").backend_id for _ in range(4)}
+        self.assertEqual(4, len(ids))
+        self.assertNotIn(1, ids)
+        with self.assertRaisesRegex(ValueError, "No available"):
+            with pool._assign("sensor") as pending:
+                pool.allocate("meter")
+        self.assertEqual(pending.backend_id, pool.allocate("meter").backend_id)
+        self.assertEqual(set(range(1, 7)), ids | {1, pending.backend_id})
+        with self.assertRaisesRegex(ValueError, "No available"):
+            pool.allocate("sensor")
+        self.assertIn(pool.allocate("zone").backend_id, range(1, 7))
+
+    def write_station_schema(self):
+        self.schema.write_text(json.dumps([
+            {"pointer": "/", "type": "object", "optional": ["sites", "notes"]},
+            {"pointer": "/sites", "type": "list"},
+            {"pointer": "/sites/*", "type": "object", "type_name": "Station", "optional": ["zone"]},
+            {"pointer": "/sites/*/zone", "type": "int"},
+            {"pointer": "/notes", "type": "list"},
+            {"pointer": "/notes/*", "type": "object", "type_name": "Note", "required": ["key"]},
+            {"pointer": "/notes/*/key", "type": "int"},
+        ]), encoding="utf-8")
+
+    def test_configured_hash_range_reaches_the_generated_builder(self):
+        self.write_station_schema()
+        config = self.root / "builder.json"
+        rels = self.root / "relationships.json"
+        rels.write_text(json.dumps({"probe": {
+            "producer": "sites[*].zone", "whole_selection": True, "methods": {"save": "notes[*].key"},
+        }}))
+        config.write_text(json.dumps({"builder": {"hash_id_max": 0}}))
+        result = self.generate("--overrides", config, "--relationships", rels, success=False)
+        self.assertIn("hash_id_max", result.stdout + result.stderr)
+        config.write_text(json.dumps({"builder": {"hash_id_max": 3}}))
+        self.generate("--overrides", config, "--relationships", rels)
+        self.assertEqual([1, 2, 3], self.probe(
+            "import json, generated_api as api\n"
+            "from unittest import TestCase\n"
+            "m = api.model(id_strategy='hash')\n"
+            "for _ in range(3): m.station().probe_all().save({})\n"
+            "data = m.config().as_dict()\n"
+            "assert [s['zone'] for s in data['sites']] == [n['key'] for n in data['notes']]\n"
+            "TestCase().assertRaisesRegex(ValueError, 'No available', m.station().probe_all)\n"
+            "print(json.dumps(sorted(s['zone'] for s in data['sites'])))"
+        ))
+
     def test_external_tags_bind_using_the_declared_consumer_key(self):
         methods = SimpleNamespace(METHOD_GROUPS={}, WHOLE_SELECTION_RULES={}, SHAREABLE_NAMESPACES=())
         store = RelationshipBuilder(
@@ -192,15 +241,7 @@ class ModelBuilderTests(unittest.TestCase):
             self.assertEqual(mixed["saved"], [{"key": 13, "note": "west"}])
 
     def test_whole_selection_uses_the_configured_producer_and_consumer_key(self):
-        self.schema.write_text(json.dumps([
-            {"pointer": "/", "type": "object", "optional": ["sites", "notes"]},
-            {"pointer": "/sites", "type": "list"},
-            {"pointer": "/sites/*", "type": "object", "type_name": "Station", "optional": ["zone"]},
-            {"pointer": "/sites/*/zone", "type": "int"},
-            {"pointer": "/notes", "type": "list"},
-            {"pointer": "/notes/*", "type": "object", "type_name": "Note", "required": ["key"]},
-            {"pointer": "/notes/*/key", "type": "int"},
-        ]), encoding="utf-8")
+        self.write_station_schema()
         relationships = self.root / "relationships.json"
         config = {"whole_selections": ["tag"], "relationships": [{
             "namespace": "tag", "producer": "sites[*].zone", "consumer": "notes[*].key",

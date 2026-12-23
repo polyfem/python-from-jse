@@ -50,6 +50,19 @@ Earlier files work unchanged. A bare list or an object with `relationships`,
 `id_groups` and `whole_selections` can use either individual relationships or
 shared `producers` and `methods`. Keep each file in one format.
 
+For builders with selection owners, `model(id_strategy="hash")` uses stable
+IDs in place of the default `"counter"` strategy. Set `builder.hash_id_max`
+in the overrides to limit the positive ID range for your backend. The default
+upper bound is 2147483647. The generator writes this setting to the builder
+manifest. A custom `selection_pool` controls its own allocation strategy.
+
+The builder hashes the initial owner identity, selection type and parameters.
+It counts identical owners separately. Project adapters can pass a unique
+string `key` when registering a record to distinguish named instances.
+Known labels and pending writes are reserved within each group. On collision,
+a second hash determines the search order for a free label. The first
+allocation keeps its ID. Existing handles keep their IDs after parameter edits.
+
 ## Standalone Usage
 
 Install the generator from this repository:
